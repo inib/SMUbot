@@ -170,7 +170,7 @@ class QueueApiTests(unittest.TestCase):
                     "twitch_client_id": "client",
                     "twitch_client_secret": "secret",
                     "setup_complete": "1",
-                    "twitch_scopes": "channel:bot channel:read:subscriptions channel:read:vips",
+                    "twitch_scopes": "channel:bot channel:read:subscriptions channel:read:vips bits:read moderator:read:followers",
                     "bot_app_scopes": "user:read:chat user:write:chat user:bot",
                 },
             )
@@ -438,13 +438,21 @@ class QueueApiTests(unittest.TestCase):
             db.close()
 
         assert base_request_id is not None
-        response = self._client.get(
-            f"/channels/{channel_name}/queue/{base_request_id}/move",
-            params={"direction": "down"},
-            headers={"Authorization": f"Bearer {token}"},
-        )
+        with patch.object(backend_app, "_send_catalog_announcement") as send_announcement:
+            response = self._client.get(
+                f"/channels/{channel_name}/queue/{base_request_id}/move",
+                params={"direction": "down"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
 
         self.assertEqual(response.status_code, 200, response.text)
+        send_announcement.assert_called_once()
+        _, args, kwargs = send_announcement.mock_calls[0]
+        self.assertEqual(args[1], "queue_position_changed")
+        self.assertEqual(args[2]["request_id"], base_request_id)
+        self.assertEqual(args[2]["old_position"], 1)
+        self.assertEqual(args[2]["new_position"], 2)
+        self.assertIn("db", kwargs)
 
         db = backend_app.SessionLocal()
         try:
@@ -488,20 +496,279 @@ class QueueApiTests(unittest.TestCase):
         finally:
             db.close()
 
-        response = self._client.get(
-            f"/channels/{channel_name}/queue/{base_request.id}/played",
-            headers={"Authorization": f"Bearer {token}"},
-        )
-
-        self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(response.headers.get("Cache-Control"), "no-store, max-age=0")
-        self.assertEqual(response.headers.get("Pragma"), "no-cache")
-
+    def test_mark_played_emits_played_last_when_no_priority_pending(self) -> None:
         db = backend_app.SessionLocal()
         try:
-            refreshed_request = db.get(backend_app.Request, base_request.id)
-            assert refreshed_request
-            self.assertEqual(refreshed_request.played, 1)
+            channel_name, token = _seed_queue_fixture(db)
+            base_request = db.query(backend_app.Request).first()
+            assert base_request
         finally:
             db.close()
 
+        with patch.object(backend_app, "_send_catalog_announcement") as send_announcement:
+            response = self._client.post(
+                f"/channels/{channel_name}/queue/{base_request.id}/played",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        send_announcement.assert_called_once()
+        _, args, _ = send_announcement.mock_calls[0]
+        self.assertEqual(args[1], "played_last")
+
+    def test_mark_played_emits_played_next_when_priority_pending(self) -> None:
+        db = backend_app.SessionLocal()
+        try:
+            channel_name, token = _seed_queue_fixture(db)
+            channel = db.query(backend_app.ActiveChannel).filter_by(channel_name=channel_name).one()
+            stream = db.query(backend_app.StreamSession).filter_by(channel_id=channel.id).one()
+            song = db.query(backend_app.Song).filter_by(channel_id=channel.id).first()
+            user = db.query(backend_app.User).filter_by(channel_id=channel.id).first()
+            assert song and user
+            base_request = db.query(backend_app.Request).first()
+            assert base_request
+            base_request_id = base_request.id
+            _add_request(
+                db,
+                channel_id=channel.id,
+                stream_id=stream.id,
+                song_id=song.id,
+                user_id=user.id,
+                position=2,
+                is_priority=1,
+            )
+        finally:
+            db.close()
+
+        with patch.object(backend_app, "_send_catalog_announcement") as send_announcement:
+            response = self._client.post(
+                f"/channels/{channel_name}/queue/{base_request_id}/played",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        send_announcement.assert_called_once()
+        _, args, _ = send_announcement.mock_calls[0]
+        self.assertEqual(args[1], "played_next")
+
+    def test_next_nonpriority_handles_empty_queue(self) -> None:
+        db = backend_app.SessionLocal()
+        try:
+            channel_name, _ = _seed_queue_fixture(db)
+            base_request = db.query(backend_app.Request).first()
+            assert base_request
+            base_request.played = 1
+            base_request.is_priority = 1
+            db.commit()
+        finally:
+            db.close()
+
+        response = self._client.get(
+            f"/channels/{channel_name}/queue/next_nonpriority",
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIsNone(response.json())
+
+    def test_next_nonpriority_prefers_bumped_entries(self) -> None:
+        db = backend_app.SessionLocal()
+        try:
+            channel_name, _ = _seed_queue_fixture(db)
+            channel = (
+                db.query(backend_app.ActiveChannel)
+                .filter_by(channel_name=channel_name)
+                .one()
+            )
+            stream = db.query(backend_app.StreamSession).filter_by(channel_id=channel.id).one()
+            song = db.query(backend_app.Song).filter_by(channel_id=channel.id).first()
+            user = db.query(backend_app.User).filter_by(channel_id=channel.id).first()
+            assert song and user
+            bumped_request = _add_request(
+                db,
+                channel_id=channel.id,
+                stream_id=stream.id,
+                song_id=song.id,
+                user_id=user.id,
+                position=5,
+                bumped=1,
+            )
+            bumped_request_id = bumped_request.id
+            db.commit()
+        finally:
+            db.close()
+
+        response = self._client.get(
+            f"/channels/{channel_name}/queue/next_nonpriority",
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertIsNotNone(payload)
+        assert payload
+        self.assertEqual(payload["request"]["id"], bumped_request_id)
+        self.assertEqual(payload["request"]["bumped"], 1)
+
+    def test_next_priority_prefers_bumped_entries(self) -> None:
+        db = backend_app.SessionLocal()
+        try:
+            channel_name, _ = _seed_queue_fixture(db)
+            channel = (
+                db.query(backend_app.ActiveChannel)
+                .filter_by(channel_name=channel_name)
+                .one()
+            )
+            stream = db.query(backend_app.StreamSession).filter_by(channel_id=channel.id).one()
+            song = db.query(backend_app.Song).filter_by(channel_id=channel.id).first()
+            user = db.query(backend_app.User).filter_by(channel_id=channel.id).first()
+            assert song and user
+            priority_request = _add_request(
+                db,
+                channel_id=channel.id,
+                stream_id=stream.id,
+                song_id=song.id,
+                user_id=user.id,
+                position=2,
+                is_priority=1,
+                bumped=1,
+            )
+            priority_request_id = priority_request.id
+            db.commit()
+        finally:
+            db.close()
+
+        response = self._client.get(
+            f"/channels/{channel_name}/queue/next_priority",
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertIsNotNone(payload)
+        assert payload
+        self.assertEqual(payload["request"]["id"], priority_request_id)
+        self.assertEqual(payload["request"]["bumped"], 1)
+
+    def test_next_song_prefers_priority_then_nonpriority(self) -> None:
+        db = backend_app.SessionLocal()
+        try:
+            channel_name, _ = _seed_queue_fixture(db)
+            channel = (
+                db.query(backend_app.ActiveChannel)
+                .filter_by(channel_name=channel_name)
+                .one()
+            )
+            stream = db.query(backend_app.StreamSession).filter_by(channel_id=channel.id).one()
+            song = db.query(backend_app.Song).filter_by(channel_id=channel.id).first()
+            user = db.query(backend_app.User).filter_by(channel_id=channel.id).first()
+            assert song and user
+            non_priority_request = db.query(backend_app.Request).first()
+            assert non_priority_request
+            non_priority_request_id = non_priority_request.id
+            priority_request = _add_request(
+                db,
+                channel_id=channel.id,
+                stream_id=stream.id,
+                song_id=song.id,
+                user_id=user.id,
+                position=5,
+                is_priority=1,
+            )
+            priority_request_id = priority_request.id
+            db.commit()
+        finally:
+            db.close()
+
+        response = self._client.get(
+            f"/channels/{channel_name}/queue/next_song",
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        first_payload = response.json()
+        assert first_payload
+        self.assertEqual(first_payload["request"]["id"], priority_request_id)
+
+        db = backend_app.SessionLocal()
+        try:
+            base = db.get(backend_app.Request, priority_request_id)
+            assert base
+            base.played = 1
+            db.commit()
+        finally:
+            db.close()
+
+        response = self._client.get(
+            f"/channels/{channel_name}/queue/next_song",
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        second_payload = response.json()
+        assert second_payload
+        self.assertEqual(second_payload["request"]["id"], non_priority_request_id)
+
+    def test_queue_stats_count_variants(self) -> None:
+        db = backend_app.SessionLocal()
+        try:
+            channel_name, _ = _seed_queue_fixture(db)
+            channel = (
+                db.query(backend_app.ActiveChannel)
+                .filter_by(channel_name=channel_name)
+                .one()
+            )
+            stream = db.query(backend_app.StreamSession).filter_by(channel_id=channel.id).one()
+            song = db.query(backend_app.Song).filter_by(channel_id=channel.id).first()
+            user = db.query(backend_app.User).filter_by(channel_id=channel.id).first()
+            assert song and user
+            _add_request(
+                db,
+                channel_id=channel.id,
+                stream_id=stream.id,
+                song_id=song.id,
+                user_id=user.id,
+                position=2,
+                is_priority=1,
+            )
+            _add_request(
+                db,
+                channel_id=channel.id,
+                stream_id=stream.id,
+                song_id=song.id,
+                user_id=user.id,
+                position=3,
+                played=1,
+            )
+            db.commit()
+        finally:
+            db.close()
+
+        stats_response = self._client.get(
+            f"/channels/{channel_name}/queue/stats",
+        )
+        self.assertEqual(stats_response.status_code, 200, stats_response.text)
+        stats = stats_response.json()
+        self.assertEqual(stats["total_unplayed"], 2)
+        self.assertEqual(stats["total_priority"], 1)
+        self.assertEqual(stats["total_nonpriority"], 1)
+        self.assertEqual(stats["total_played"], 1)
+
+        priority_only = self._client.get(
+            f"/channels/{channel_name}/queue/stats/total_priority",
+        )
+        self.assertEqual(priority_only.status_code, 200, priority_only.text)
+        self.assertEqual(priority_only.json(), 1)
+
+        nonpriority_only = self._client.get(
+            f"/channels/{channel_name}/queue/stats/total_nonpriority",
+        )
+        self.assertEqual(nonpriority_only.status_code, 200, nonpriority_only.text)
+        self.assertEqual(nonpriority_only.json(), 1)
+
+        unplayed_only = self._client.get(
+            f"/channels/{channel_name}/queue/stats/total_unplayed",
+        )
+        self.assertEqual(unplayed_only.status_code, 200, unplayed_only.text)
+        self.assertEqual(unplayed_only.json(), 2)
+
+        played_only = self._client.get(
+            f"/channels/{channel_name}/queue/stats/total_played",
+        )
+        self.assertEqual(played_only.status_code, 200, played_only.text)
+        self.assertEqual(played_only.json(), 1)

@@ -28,6 +28,8 @@ const state = {
 };
 const setupGuardEl = document.getElementById('setup-guard');
 
+let channelScopeInfo = { scopes: [], owner: null, authorized: false, fetched: false };
+
 function showSetupGuard(message) {
   if (!setupGuardEl) return;
   if (!message) {
@@ -88,6 +90,27 @@ function getBotScopes() {
   return [];
 }
 
+/**
+ * Normalize the cached OAuth scopes for the active channel into a lower-cased Set.
+ * Dependencies: consumes `channelScopeInfo` populated by loadChannelScopes() and trusts the backend `/channels/{channel}/oauth` response.
+ * Code customers: scope-aware setting guards and helper text renderers that need quick membership checks.
+ * Used variables/origin: pulls `channelScopeInfo.scopes` (backend supplied) and lowercases them for consistent comparisons.
+ */
+function getActiveChannelScopeSet() {
+  const scopes = Array.isArray(channelScopeInfo?.scopes) ? channelScopeInfo.scopes : [];
+  return new Set(scopes.map(scope => (typeof scope === 'string' ? scope.toLowerCase() : '')).filter(Boolean));
+}
+
+/**
+ * Determine whether scope data is ready for the selected channel.
+ * Dependencies: relies on channelScopeInfo flags set by loadChannelScopes() and resets performed in selectChannel().
+ * Code customers: settings builders and save guards that must avoid acting when scope state is unknown.
+ * Used variables/origin: checks `channelScopeInfo.fetched` which is set after `/channels/{channel}/oauth` requests.
+ */
+function hasChannelScopeData() {
+  return channelScopeInfo?.fetched === true;
+}
+
 function getTwitchClientId() {
   return state.systemConfig?.twitch_client_id || '';
 }
@@ -95,6 +118,9 @@ let channelName = '';
 let userLogin = '';
 let userInfo = null;
 let channelsCache = [];
+const USER_PAGE_SIZE = 25;
+const PLAYLIST_TWITCH_USER = '__playlist__';
+const usersState = { searchTerm: '', page: 0, total: 0, ownerLogin: null, debounce: null };
 
 function qs(id) { return document.getElementById(id); }
 
@@ -163,7 +189,7 @@ async function loadSystemMeta() {
   return systemMeta;
 }
 
-const BASE_TAB_KEYS = ['queue', 'playlists', 'users', 'settings', 'events', 'overlays'];
+const BASE_TAB_KEYS = ['queue', 'playlists', 'users', 'settings', 'messages', 'events', 'overlays'];
 
 const botStatusEl = qs('bot-status');
 const previewVideoEl = qs('preview-video');
@@ -177,6 +203,7 @@ const queueToggleBtn = qs('queue-toggle');
 const queueContent = qs('queue-content');
 const previewToggleBtn = qs('preview-toggle');
 const previewContent = qs('preview-content');
+const quickControlsContainer = qs('quick-controls');
 
 const eventFeedEl = qs('event-feed');
 const eventStatusEl = qs('event-status');
@@ -186,6 +213,8 @@ const streamerbotNotesField = qs('streamerbot-notes-field');
 const streamerbotShortcutsEl = qs('streamerbot-shortcuts');
 const streamerbotShortcutList = qs('streamerbot-shortcut-list');
 const streamerbotShortcutStatus = qs('streamerbot-shortcuts-status');
+const streamerbotLoadKeyBtn = qs('streamerbot-load-key');
+const streamerbotShortcutFooter = qs('streamerbot-shortcuts-footer');
 
 const channelKeyCard = qs('channel-key-card');
 const channelKeySecretEl = qs('channel-key-secret');
@@ -204,6 +233,10 @@ const playlistsContainer = qs('playlists');
 const playlistModeInputs = playlistForm ? Array.from(playlistForm.querySelectorAll('input[name="playlist-mode"]')) : [];
 const playlistSections = playlistForm ? Array.from(playlistForm.querySelectorAll('.playlist-form-section')) : [];
 const toastContainer = qs('toast-container');
+const messagesCatalogEl = qs('messages-catalog');
+const messagesStatusEl = qs('messages-status');
+const messagesSaveBtn = qs('messages-save-btn');
+const messagesResetBtn = qs('messages-reset-btn');
 let playlistPickerEl = null;
 let playlistPickerSelect = null;
 let playlistPickerCancelBtn = null;
@@ -218,28 +251,133 @@ let currentPreviewResults = [];
 let previewSearchToken = 0;
 let previewCopyResetTimer = null;
 const previewDefaultMessage = 'Select a request to load YouTube Music matches.';
+let messageCatalogData = null;
+let channelMessageRows = [];
+let messagesDirtyMap = new Map();
+let messagesBusy = false;
+
+const STREAMERBOT_SHORTCUT_SUMMARY = 'Queue lookups return { request, song, user } payloads; stats endpoints return integers; admin toggles echo updated request metadata.';
 
 const STREAMERBOT_SHORTCUTS = [
   {
+    id: 'next-song',
+    title: 'Next song',
+    description: 'GET the next playable request, preferring priority picks first.',
+    path: ({ apiBase, encodedChannel }) => `${apiBase}/channels/${encodedChannel}/queue/next_song`,
+    requiresChannelKey: false,
+    responseHint: 'Returns a { request, song, user } object or null.'
+  },
+  {
+    id: 'next-priority',
+    title: 'Next priority request',
+    description: 'GET the next pending priority entry when you only want boosted picks.',
+    path: ({ apiBase, encodedChannel }) => `${apiBase}/channels/${encodedChannel}/queue/next_priority`,
+    requiresChannelKey: false,
+    responseHint: 'Returns a { request, song, user } object or null.'
+  },
+  {
+    id: 'next-nonpriority',
+    title: 'Next non-priority request',
+    description: 'GET the next pending non-priority entry, bump-aware.',
+    path: ({ apiBase, encodedChannel }) => `${apiBase}/channels/${encodedChannel}/queue/next_nonpriority`,
+    requiresChannelKey: false,
+    responseHint: 'Returns a { request, song, user } object or null.'
+  },
+  {
+    id: 'random-nonpriority',
+    title: 'Random non-priority',
+    description: 'GET a random pending non-priority request for giveaways or variety.',
+    path: ({ apiBase, encodedChannel }) => `${apiBase}/channels/${encodedChannel}/queue/random_nonpriority`,
+    requiresChannelKey: false,
+    responseHint: 'Returns a { request, song, user } object or null.'
+  },
+  {
+    id: 'queue-stats',
+    title: 'Queue stats',
+    description: 'GET aggregate counts for the active stream queue.',
+    path: ({ apiBase, encodedChannel }) => `${apiBase}/channels/${encodedChannel}/queue/stats`,
+    requiresChannelKey: false,
+    responseHint: 'Returns total_unplayed, total_priority, total_nonpriority, total_played.'
+  },
+  {
+    id: 'queue-total-priority',
+    title: 'Priority count',
+    description: 'GET only the unplayed priority request count.',
+    path: ({ apiBase, encodedChannel }) => `${apiBase}/channels/${encodedChannel}/queue/stats/total_priority`,
+    requiresChannelKey: false,
+    responseHint: 'Returns an integer count.'
+  },
+  {
+    id: 'queue-total-nonpriority',
+    title: 'Non-priority count',
+    description: 'GET only the unplayed non-priority request count.',
+    path: ({ apiBase, encodedChannel }) => `${apiBase}/channels/${encodedChannel}/queue/stats/total_nonpriority`,
+    requiresChannelKey: false,
+    responseHint: 'Returns an integer count.'
+  },
+  {
+    id: 'queue-total-unplayed',
+    title: 'Total unplayed count',
+    description: 'GET the remaining unplayed requests regardless of priority.',
+    path: ({ apiBase, encodedChannel }) => `${apiBase}/channels/${encodedChannel}/queue/stats/total_unplayed`,
+    requiresChannelKey: false,
+    responseHint: 'Returns an integer count.'
+  },
+  {
+    id: 'queue-total-played',
+    title: 'Total played count',
+    description: 'GET the number of requests already marked played.',
+    path: ({ apiBase, encodedChannel }) => `${apiBase}/channels/${encodedChannel}/queue/stats/total_played`,
+    requiresChannelKey: false,
+    responseHint: 'Returns an integer count.'
+  },
+  {
+    id: 'bump-admin',
+    title: 'Bump to priority',
+    description: 'POST/GET to force a request into priority status.',
+    path: ({ apiBase, encodedChannel }) => `${apiBase}/channels/${encodedChannel}/queue/REQUEST_ID/bump_admin`,
+    requiresChannelKey: true,
+    responseHint: 'Returns the updated request payload.'
+  },
+  {
+    id: 'move-request',
+    title: 'Move request',
+    description: 'POST/GET to move a request up or down in the queue.',
+    path: ({ apiBase, encodedChannel }) => `${apiBase}/channels/${encodedChannel}/queue/REQUEST_ID/move`,
+    requiresChannelKey: true,
+    responseHint: 'Returns the updated request payload.'
+  },
+  {
+    id: 'skip-request',
+    title: 'Skip request',
+    description: 'POST/GET to send a request to the end of the line.',
+    path: ({ apiBase, encodedChannel }) => `${apiBase}/channels/${encodedChannel}/queue/REQUEST_ID/skip`,
+    requiresChannelKey: true,
+    responseHint: 'Returns the updated request payload.'
+  },
+  {
+    id: 'toggle-priority',
+    title: 'Toggle priority',
+    description: 'POST/GET to enable or disable priority on a request.',
+    path: ({ apiBase, encodedChannel }) => `${apiBase}/channels/${encodedChannel}/queue/REQUEST_ID/priority`,
+    requiresChannelKey: true,
+    responseHint: 'Returns the updated request payload.'
+  },
+  {
     id: 'mark-played',
-    title: 'Mark song played',
-    description: 'POST to flag a queued request as played when you finish it on stream.',
-    buildUrl: ({ apiBase, encodedChannel, encodedKey }) =>
-      `${apiBase}/channels/${encodedChannel}/queue/REQUEST_ID/played?channel_key=${encodedKey}`
+    title: 'Mark played',
+    description: 'POST/GET to mark a queued request as finished.',
+    path: ({ apiBase, encodedChannel }) => `${apiBase}/channels/${encodedChannel}/queue/REQUEST_ID/played`,
+    requiresChannelKey: true,
+    responseHint: 'Returns the updated request payload.'
   },
   {
-    id: 'bump-random',
-    title: 'Bump a random song',
-    description: 'GET a non-priority request to feature; combine with bump_admin to spotlight it.',
-    buildUrl: ({ apiBase, encodedChannel, encodedKey }) =>
-      `${apiBase}/channels/${encodedChannel}/queue/random_nonpriority?channel_key=${encodedKey}`
-  },
-  {
-    id: 'up-next',
-    title: "What's up next",
-    description: 'GET the active queue and read the first unplayed entry for overlays or callouts.',
-    buildUrl: ({ apiBase, encodedChannel, encodedKey }) =>
-      `${apiBase}/channels/${encodedChannel}/queue?channel_key=${encodedKey}`
+    id: 'queue-full',
+    title: 'Full queue',
+    description: 'GET the full queue with song and requester context.',
+    path: ({ apiBase, encodedChannel }) => `${apiBase}/channels/${encodedChannel}/queue/full`,
+    requiresChannelKey: false,
+    responseHint: 'Returns an array of { request, song, user } rows.'
   }
 ];
 
@@ -460,13 +598,68 @@ let channelEventSocket = null;
 let channelEventTimer = null;
 let channelEventShouldReconnect = false;
 
+const PRICING_SCOPE_REQUIREMENTS = {
+  prio_follow_enabled: ['moderator:read:followers'],
+  prio_raid_enabled: ['channel:bot'],
+  prio_bits_per_point: ['bits:read'],
+  prio_gifts_per_point: ['channel:read:subscriptions'],
+  prio_sub_tier1_points: ['channel:read:subscriptions'],
+  prio_sub_tier2_points: ['channel:read:subscriptions'],
+  prio_sub_tier3_points: ['channel:read:subscriptions'],
+};
+
+/**
+ * Return the set of missing Twitch scopes for a given setting key.
+ * Dependencies: requires `channelScopeInfo` to have been filled by loadChannelScopes(); falls back to
+ * treating scopes as missing when data is unavailable to avoid accidental writes.
+ * Code customers: setting form renderer and updateSetting() guard logic.
+ * Used variables/origin: pulls required scopes from PRICING_SCOPE_REQUIREMENTS and compares them to getActiveChannelScopeSet().
+ */
+function getMissingScopesForSetting(key) {
+  const required = PRICING_SCOPE_REQUIREMENTS[key];
+  if (!required || !required.length) { return []; }
+  const scopeSet = getActiveChannelScopeSet();
+  if (!hasChannelScopeData()) { return required.slice(); }
+  return required.filter(scope => !scopeSet.has(scope.toLowerCase()));
+}
+
+/**
+ * Build a user-facing helper message explaining which scopes are absent.
+ * Dependencies: uses getMissingScopesForSetting() and channelScopeInfo metadata populated from `/channels/{channel}/oauth`.
+ * Code customers: inline setting hints and client-side save guards.
+ * Used variables/origin: formats scope names from PRICING_SCOPE_REQUIREMENTS and references channelScopeInfo.owner for context.
+ */
+function formatScopeWarning(key) {
+  const missing = getMissingScopesForSetting(key);
+  if (!missing.length) { return ''; }
+  const suffix = channelScopeInfo?.owner ? ` for ${channelScopeInfo.owner}` : '';
+  const scopeLabel = missing.length === 1 ? 'scope' : 'scopes';
+  return `Missing Twitch ${scopeLabel}${suffix}: ${missing.join(', ')}. Reauthorize the channel from the landing page to unlock pricing features.`;
+}
+
+const SETTING_GROUP_LABELS = {
+  main: 'Main Queue Controls',
+  bot: 'Bot Control',
+  caps: 'Queue Caps',
+  earn: 'Earn points',
+  followers: 'Followers/Raids',
+  reset: 'Points earned per Queue Reset',
+  experimental: 'Experimental flags',
+  other: 'Other settings',
+};
+
+const SETTING_GROUP_ORDER = ['main', 'bot', 'caps', 'earn', 'followers', 'reset', 'experimental', 'other'];
+
+const BOT_CONNECTION_SETTING_KEY = '__bot_connection_state';
+
 const SETTINGS_CONFIG = {
   queue_closed: {
     type: 'boolean',
     label: 'Pause new requests',
-    description: 'When enabled, chat cannot add new songs. Existing queue entries stay untouched.',
+    description: 'When enabled, chat cannot add new songs. Hitting the overall queue cap also toggles this on automatically until you reopen it.',
     onLabel: 'Paused',
     offLabel: 'Accepting',
+    group: 'main',
   },
   prio_only: {
     type: 'boolean',
@@ -474,15 +667,41 @@ const SETTINGS_CONFIG = {
     description: 'Require viewers to spend priority points or other privileges to add requests.',
     onLabel: 'Required',
     offLabel: 'Optional',
+    group: 'main',
   },
   allow_bumps: {
     type: 'boolean',
-    label: 'Allow chat bumps',
-    description: 'Reserved for a future feature. Toggling this has no effect yet on queue behaviour.',
+    label: 'Enable point spending',
+    description: 'Master toggle for consuming priority points on new or existing requests.',
     onLabel: 'Enabled',
     offLabel: 'Disabled',
-    disabled: true,
-    disabledReason: 'Chat bump restrictions are not implemented yet.',
+    group: 'main',
+  },
+  full_auto_priority_mode: {
+    type: 'boolean',
+    label: 'Full auto priority mode',
+    description: 'Automatically spend saved points to upgrade incoming and pending requests.',
+    onLabel: 'Auto',
+    offLabel: 'Manual',
+    group: 'main',
+  },
+  overall_queue_cap: {
+    type: 'number',
+    label: 'Overall queue cap',
+    description: 'Maximum pending requests (0–100). When the queue reaches this size, intake pauses and a queue status event notifies overlays.',
+    min: 0,
+    max: 100,
+    step: 1,
+    group: 'caps',
+  },
+  nonpriority_queue_cap: {
+    type: 'number',
+    label: 'Non-priority cap',
+    description: 'Maximum pending non-priority requests (0–100). Priority submissions stay open, but regular requests are rejected when the cap is full.',
+    min: 0,
+    max: 100,
+    step: 1,
+    group: 'caps',
   },
   max_requests_per_user: {
     type: 'number',
@@ -496,6 +715,7 @@ const SETTINGS_CONFIG = {
       activeLabel: 'No limit active',
       fallback: 0,
     },
+    group: 'caps',
   },
   max_prio_points: {
     type: 'number',
@@ -503,6 +723,126 @@ const SETTINGS_CONFIG = {
     description: 'Highest number of priority points that any viewer can hold.',
     min: 0,
     step: 1,
+    group: 'caps',
+  },
+  prio_follow_enabled: {
+    type: 'boolean',
+    label: 'Award follows',
+    description: 'Grant a priority point when someone follows the channel. Disable to ignore follow pings.',
+    onLabel: 'Enabled',
+    offLabel: 'Disabled',
+    group: 'followers',
+  },
+  prio_raid_enabled: {
+    type: 'boolean',
+    label: 'Award raids',
+    description: 'Grant a priority point to the raider when they include an ID in the event payload.',
+    onLabel: 'Enabled',
+    offLabel: 'Disabled',
+    group: 'followers',
+  },
+  prio_bits_per_point: {
+    type: 'number',
+    label: 'Bits per point',
+    description: 'How many bits are required to earn a single priority point. Set to 0 to disable bits rewards.',
+    min: 0,
+    step: 50,
+    group: 'earn',
+  },
+  prio_gifts_per_point: {
+    type: 'number',
+    label: 'Gifted subs per point',
+    description: 'Number of gifted subs required to grant one priority point. Tier bonuses still apply. Set to 0 to turn off gifts-based awards.',
+    min: 0,
+    step: 1,
+    group: 'earn',
+  },
+  prio_sub_tier1_points: {
+    type: 'number',
+    label: 'Points per Tier 1 sub',
+    description: 'Priority points granted per Tier 1 subscription event (or Prime). 0 disables.',
+    min: 0,
+    step: 1,
+    group: 'earn',
+  },
+  prio_sub_tier2_points: {
+    type: 'number',
+    label: 'Points per Tier 2 sub',
+    description: 'Priority points granted per Tier 2 subscription event. 0 disables.',
+    min: 0,
+    step: 1,
+    group: 'earn',
+  },
+  prio_sub_tier3_points: {
+    type: 'number',
+    label: 'Points per Tier 3 sub',
+    description: 'Priority points granted per Tier 3 subscription event. 0 disables.',
+    min: 0,
+    step: 1,
+    group: 'earn',
+  },
+  prio_reset_points_tier1: {
+    type: 'number',
+    label: 'Reset Tier 1 bonus',
+    description: 'Priority points auto-awarded to Tier 1 or Prime subscribers when a new stream/queue starts.',
+    min: 0,
+    step: 1,
+    group: 'reset',
+  },
+  prio_reset_points_tier2: {
+    type: 'number',
+    label: 'Reset Tier 2 bonus',
+    description: 'Priority points auto-awarded to Tier 2 subscribers when a new stream/queue starts.',
+    min: 0,
+    step: 1,
+    group: 'reset',
+  },
+  prio_reset_points_tier3: {
+    type: 'number',
+    label: 'Reset Tier 3 bonus',
+    description: 'Priority points auto-awarded to Tier 3 subscribers when a new stream/queue starts.',
+    min: 0,
+    step: 1,
+    group: 'reset',
+  },
+  prio_reset_points_vip: {
+    type: 'number',
+    label: 'Reset VIP bonus',
+    description: 'Priority points auto-awarded to VIPs each time the queue resets for a new stream.',
+    min: 0,
+    step: 1,
+    group: 'reset',
+  },
+  prio_reset_points_mod: {
+    type: 'number',
+    label: 'Reset moderator bonus',
+    description: 'Priority points auto-awarded to moderators when the queue resets. Uses saved moderator links.',
+    min: 0,
+    step: 1,
+    group: 'reset',
+  },
+  free_mod_priority_requests: {
+    type: 'boolean',
+    label: 'Mods get free priority',
+    description: 'Allow moderators to mark requests as priority without spending points.',
+    onLabel: 'Free',
+    offLabel: 'Charged',
+    group: 'main',
+  },
+  bot_message_level: {
+    type: 'bot-message-level',
+    label: 'Bot message level',
+    description: 'Choose chat output verbosity for bot responses in this channel.',
+    group: 'bot',
+  },
+  [BOT_CONNECTION_SETTING_KEY]: {
+    type: 'bot-connection',
+    label: 'Bot connection',
+    description: 'Connect or disconnect the chat bot for this channel.',
+    onLabel: 'Connected',
+    offLabel: 'Disconnected',
+    group: 'bot',
+    virtual: true,
   },
   other_flags: {
     type: 'text',
@@ -510,8 +850,99 @@ const SETTINGS_CONFIG = {
     description: 'Advanced, comma-separated flags for beta features. Leave blank unless directed.',
     multiline: true,
     placeholder: 'flag-one,flag-two',
+    group: 'experimental',
   },
 };
+
+const QUICK_CONTROL_KEYS = ['queue_closed', 'prio_only', 'allow_bumps', 'full_auto_priority_mode'];
+
+const BOT_CONTROL_OPTION_MODEL = {
+  connection: [
+    { value: 'connect', label: 'Connect bot to chat', joinActive: 1 },
+    { value: 'disconnect', label: 'Disconnect bot from chat', joinActive: 0 },
+  ],
+  verbosity: [
+    { value: 'mute', label: 'Mute' },
+    { value: 'normal', label: 'Normal' },
+    { value: 'verbose', label: 'Verbose' },
+    { value: 'debug', label: 'Debug' },
+  ],
+};
+
+/**
+ * Resolve bot-control option sets for a specific control surface.
+ * Dependencies: reads BOT_CONTROL_OPTION_MODEL constants only.
+ * Code customers: applyBotMessageLevelSelection(), applyBotConnectionSelection(), createBotSettingControl(), and header verbosity rendering.
+ * Used variables/origin: returns a cloned options array for `connection` or `verbosity` from static in-file model data.
+ */
+function getBotControlOptions(type) {
+  const options = BOT_CONTROL_OPTION_MODEL[type];
+  return Array.isArray(options) ? options.slice() : [];
+}
+
+/**
+ * Persist bot message verbosity for the active channel.
+ * Dependencies: requires `channelName`, API origin, and getBotControlOptions('verbosity') for validation.
+ * Code customers: header verbosity-only select and settings `bot_message_level` row.
+ * Used variables/origin: writes `{ bot_message_level }` to `PUT /channels/{channel}/settings`.
+ */
+async function applyBotMessageLevelSelection(selectionValue, { refreshSettingsView = true } = {}) {
+  if (!channelName) { return false; }
+  const allowedLevels = new Set(getBotControlOptions('verbosity').map(option => option.value));
+  if (!allowedLevels.has(selectionValue)) { return false; }
+  const encodedChannel = encodeURIComponent(channelName);
+  try {
+    const resp = await fetch(`${API}/channels/${encodedChannel}/settings`, {
+      method: 'PUT',
+      body: JSON.stringify({ bot_message_level: selectionValue }),
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include'
+    });
+    if (!resp.ok) {
+      throw new Error(`bot message level update failed (${resp.status})`);
+    }
+    await updateRegButton();
+    if (refreshSettingsView) {
+      await fetchSettings();
+    }
+    return true;
+  } catch (err) {
+    console.error('Failed to apply bot message level selection', selectionValue, err);
+    alert('Unable to update bot verbosity. Please try again.');
+    return false;
+  }
+}
+
+/**
+ * Persist bot connect/disconnect state for the active channel.
+ * Dependencies: requires `channelName`, API origin, and getBotControlOptions('connection') for join-state mapping.
+ * Code customers: settings `bot-connection` row.
+ * Used variables/origin: maps `connect`/`disconnect` to `PUT /channels/{channel}?join_active=...`.
+ */
+async function applyBotConnectionSelection(selectionValue, { refreshSettingsView = true } = {}) {
+  if (!channelName) { return false; }
+  const option = getBotControlOptions('connection').find(entry => entry.value === selectionValue);
+  if (!option) { return false; }
+  const encodedChannel = encodeURIComponent(channelName);
+  try {
+    const resp = await fetch(`${API}/channels/${encodedChannel}?join_active=${option.joinActive}`, {
+      method: 'PUT',
+      credentials: 'include'
+    });
+    if (!resp.ok) {
+      throw new Error(`channel status update failed (${resp.status})`);
+    }
+    await updateRegButton();
+    if (refreshSettingsView) {
+      await fetchSettings();
+    }
+    return true;
+  } catch (err) {
+    console.error('Failed to apply bot connection selection', selectionValue, err);
+    alert('Unable to update bot connection state. Please try again.');
+    return false;
+  }
+}
 
 function getChannelInfo(name) {
   if (!name) { return null; }
@@ -669,18 +1100,23 @@ function showTab(name) {
       tabBtn.classList.toggle('active', t === name);
     }
   });
+  if (name === 'messages') {
+    fetchMessagesView();
+  }
 }
 
 qs('tab-queue').onclick = () => showTab('queue');
 qs('tab-playlists').onclick = () => showTab('playlists');
 qs('tab-users').onclick = () => showTab('users');
 qs('tab-settings').onclick = () => showTab('settings');
+qs('tab-messages').onclick = () => showTab('messages');
 qs('tab-events').onclick = () => showTab('events');
 qs('tab-overlays').onclick = () => showTab('overlays');
 const tabDevBtn = qs('tab-dev');
 if (tabDevBtn) {
   tabDevBtn.onclick = () => showTab('dev');
 }
+wireUsersControls();
 
 // ===== Queue functions =====
 function ytId(url) {
@@ -1814,6 +2250,7 @@ document.addEventListener('keydown', evt => {
 
 document.addEventListener('DOMContentLoaded', () => {
   initPlaylistPickerElements();
+  renderUsersLegend();
 });
 
 function formatTier(tier) {
@@ -2059,28 +2496,326 @@ async function markPlayed(id) {
 }
 
 qs('archive-btn').onclick = () => fetch(`${API}/channels/${channelName}/streams/archive`, { method: 'POST', credentials: 'include' });
-qs('mute-btn').onclick = () => fetch(`${API}/channels/${channelName}/settings`, {
-  method: 'PUT',
-  body: JSON.stringify({ queue_closed: 1 }),
-  headers: { 'Content-Type': 'application/json' },
-  credentials: 'include'
-});
+
 
 // ===== Users view =====
-async function fetchUsers() {
-  const resp = await fetch(`${API}/channels/${channelName}/users`, { credentials: 'include' });
-  if (!resp.ok) { return; }
-  const data = await resp.json();
-  const u = qs('users');
-  u.innerHTML = '';
-  data.forEach(user => {
-    const row = document.createElement('div');
-    row.className = 'req';
-    row.innerHTML = `<span>${user.username} (${user.prio_points})</span>
-      <span class="ctrl"><button onclick="modPoints(${user.id},1)">+1</button><button onclick="modPoints(${user.id},-1)">-1</button></span>`;
-    u.appendChild(row);
+/**
+ * Filter user rows to drop channel owner and playlist automation entries.
+ * Dependencies: leverages `usersState.ownerLogin`, the PLAYLIST_TWITCH_USER
+ * constant, and username/twitch_id fields returned by the backend.
+ * Code customers: fetchUsers() rendering flow and pagination recalculations
+ * that need a sanitized list before drawing the UI.
+ * Used variables/origin: consumes `usersState` values mutated by
+ * fetchUsers()/loadChannelScopes() plus raw user payloads from the API.
+ */
+function filterVisibleUsers(users) {
+  const owner = usersState.ownerLogin ? usersState.ownerLogin.toLowerCase() : null;
+  return users.filter(user => {
+    if (!user || typeof user !== 'object') { return false; }
+    const username = typeof user.username === 'string' ? user.username.toLowerCase() : '';
+    const twitchId = typeof user.twitch_id === 'string' ? user.twitch_id : '';
+    if (owner && username === owner) { return false; }
+    if (twitchId === PLAYLIST_TWITCH_USER || username === 'playlist') { return false; }
+    return true;
   });
 }
+
+/**
+ * Update pagination controls to match the current user list state.
+ * Dependencies: expects DOM nodes `users-prev`, `users-next`, and
+ * `users-page` plus `usersState.total` and `USER_PAGE_SIZE` for math.
+ * Code customers: fetchUsers() after loading data and pagination button
+ * handlers after page changes.
+ * Used variables/origin: reads `usersState.page` for the current offset and
+ * derives total pages from backend-provided totals.
+ */
+function updateUsersPaginationControls() {
+  const prev = qs('users-prev');
+  const next = qs('users-next');
+  const pageLabel = qs('users-page');
+  const totalPages = Math.max(1, Math.ceil(usersState.total / USER_PAGE_SIZE) || 1);
+  const safePage = Math.min(usersState.page, totalPages - 1);
+  if (safePage !== usersState.page) {
+    usersState.page = safePage;
+  }
+  const displayPage = usersState.page + 1;
+  if (pageLabel) {
+    pageLabel.textContent = `Page ${displayPage} of ${totalPages}`;
+  }
+  if (prev) {
+    prev.disabled = usersState.page <= 0;
+  }
+  if (next) {
+    next.disabled = usersState.page + 1 >= totalPages;
+  }
+}
+
+const USER_BADGE_DEFINITIONS = Object.freeze([
+  {
+    role: 'mod',
+    legendLabel: 'Moderator',
+    legendSymbol: 'M',
+    ariaLabel: 'Moderator',
+    matches: user => user?.is_mod === true,
+    resolveLabel: () => 'M',
+  },
+  {
+    role: 'vip',
+    legendLabel: 'VIP',
+    legendSymbol: 'V',
+    ariaLabel: 'VIP',
+    matches: user => user?.is_vip === true,
+    resolveLabel: () => 'V',
+  },
+  {
+    role: 'sub',
+    legendLabel: 'Subscriber',
+    legendSymbol: '1',
+    ariaLabel: 'Subscriber',
+    matches: user => user?.is_subscriber === true,
+    resolveLabel: user => {
+      const tier = typeof user?.subscriber_tier === 'string' ? user.subscriber_tier : '';
+      const parsed = parseInt(tier, 10);
+      if (!Number.isNaN(parsed) && parsed >= 1000) {
+        return `${Math.floor(parsed / 1000)}`;
+      }
+      return tier?.slice(0, 1) || 'S';
+    },
+  },
+  {
+    role: 'viewer',
+    legendLabel: 'Viewer',
+    legendSymbol: '•',
+    ariaLabel: 'Viewer',
+    matches: () => true,
+    resolveLabel: () => '•',
+  },
+]);
+
+/**
+ * Render the compact badge legend row shown above the users list.
+ * Dependencies: uses `USER_BADGE_DEFINITIONS` to stay aligned with badge
+ * rendering and expects `#users-legend` to exist in index.html.
+ * Code customers: users tab bootstrap and regression tests verifying legend
+ * hooks. Used variables/origin: legend labels/symbols come from the shared
+ * badge definition map.
+ */
+function renderUsersLegend() {
+  const legend = qs('users-legend');
+  if (!legend) { return; }
+  legend.innerHTML = '';
+  USER_BADGE_DEFINITIONS.forEach(definition => {
+    const item = document.createElement('div');
+    item.className = 'users-legend-item';
+    item.setAttribute('role', 'listitem');
+
+    const badge = document.createElement('span');
+    badge.className = `user-role-badge user-role-${definition.role}`;
+    badge.textContent = definition.legendSymbol;
+    badge.setAttribute('role', 'img');
+    badge.setAttribute('aria-label', `${definition.legendLabel} badge`);
+    badge.title = `${definition.legendLabel} badge`;
+
+    const text = document.createElement('span');
+    text.className = 'users-legend-text';
+    if (definition.role === 'sub') {
+      text.textContent = `${definition.legendLabel} (tier)`;
+    } else {
+      text.textContent = definition.legendLabel;
+    }
+
+    item.appendChild(badge);
+    item.appendChild(text);
+    legend.appendChild(item);
+  });
+}
+
+/**
+ * Determine the highest-priority badge to display for a user.
+ * Dependencies: consumes role hints (`is_mod`, `is_vip`, `is_subscriber`,
+ * `subscriber_tier`) returned by the `/channels/{channel}/users` endpoint.
+ * Code customers: renderUsers() for badge rendering and regression tests that
+ * assert role ordering. Used variables/origin: raw user payload fields plus a
+ * tier parsing helper for subscriber labels.
+ */
+function resolveUserBadge(user) {
+  const match = USER_BADGE_DEFINITIONS.find(definition => definition.matches(user)) || USER_BADGE_DEFINITIONS[USER_BADGE_DEFINITIONS.length - 1];
+  return {
+    role: match.role,
+    label: match.resolveLabel(user),
+    ariaLabel: `${match.ariaLabel} badge`,
+  };
+}
+
+/**
+ * Create a consistently styled role badge element.
+ * Dependencies: CSS classes defined in style.css under .user-role-badge and
+ * per-role modifiers. Code customers: renderUsers() when drawing each row.
+ * Used variables/origin: derived badge metadata from resolveUserBadge().
+ */
+function renderUserBadge(user) {
+  const badge = resolveUserBadge(user);
+  const el = document.createElement('span');
+  el.className = `user-role-badge user-role-${badge.role}`;
+  el.textContent = badge.label;
+  el.setAttribute('role', 'img');
+  el.setAttribute('aria-label', badge.ariaLabel);
+  el.title = badge.ariaLabel;
+  return el;
+}
+
+/**
+ * Create a metadata chip with consistent brackets for extra context.
+ * Dependencies: user role list rows that expect bracketed chips.
+ * Code customers: renderUsers() meta section.
+ * Used variables/origin: label/value inputs describing points or backlog.
+ */
+function createUserMetaChip(label, value) {
+  const chip = document.createElement('span');
+  chip.className = 'user-meta-chip';
+  chip.textContent = `[${label}: ${value}]`;
+  return chip;
+}
+
+/**
+ * Render the user list with current filters and pagination applied.
+ * Dependencies: requires `users` container element, `filterVisibleUsers`, and
+ * `modPoints` for adjusting priority points.
+ * Code customers: fetchUsers(), which passes in the latest page of results.
+ * Used variables/origin: consumes sanitized arrays of API payloads with role
+ * metadata and displays inline action buttons.
+ */
+function renderUsers(users) {
+  const container = qs('users');
+  if (!container) { return; }
+  container.innerHTML = '';
+   container.classList.add('users-list');
+  if (!users.length) {
+    const empty = document.createElement('div');
+    empty.className = 'muted';
+    empty.textContent = 'No users match your search yet.';
+    container.appendChild(empty);
+    return;
+  }
+  users.forEach(user => {
+    const row = document.createElement('div');
+    row.className = 'user-row';
+
+    const identity = document.createElement('div');
+    identity.className = 'user-identity';
+
+    const topLine = document.createElement('div');
+    topLine.className = 'user-topline';
+    topLine.appendChild(renderUserBadge(user));
+
+    const name = document.createElement('span');
+    name.className = 'user-name';
+    name.textContent = user.username || 'Unknown user';
+    topLine.appendChild(name);
+    identity.appendChild(topLine);
+
+    const metaLine = document.createElement('div');
+    metaLine.className = 'user-meta-line';
+    const behindValue = Number.isFinite(Number(user.amount_requested)) ? Number(user.amount_requested) : null;
+    if (behindValue !== null) {
+      metaLine.appendChild(createUserMetaChip('behind', behindValue));
+    }
+    metaLine.appendChild(createUserMetaChip('prio', Math.max(0, user.prio_points || 0)));
+    identity.appendChild(metaLine);
+
+    const actions = document.createElement('div');
+    actions.className = 'user-actions';
+    const plusBtn = document.createElement('button');
+    plusBtn.type = 'button';
+    plusBtn.textContent = '+1';
+    plusBtn.setAttribute('aria-label', `Add priority point to ${user.username}`);
+    plusBtn.onclick = () => modPoints(user.id, 1);
+    const minusBtn = document.createElement('button');
+    minusBtn.type = 'button';
+    minusBtn.textContent = '-1';
+    minusBtn.setAttribute('aria-label', `Remove priority point from ${user.username}`);
+    minusBtn.onclick = () => modPoints(user.id, -1);
+    const deleteBtn = document.createElement('button');
+    deleteBtn.type = 'button';
+    deleteBtn.className = 'danger';
+    deleteBtn.textContent = 'Delete';
+    deleteBtn.setAttribute('aria-label', `Delete user ${user.username}`);
+    deleteBtn.onclick = () => deleteUser(user.id, user.username, deleteBtn);
+    actions.appendChild(plusBtn);
+    actions.appendChild(minusBtn);
+    actions.appendChild(deleteBtn);
+
+    row.appendChild(identity);
+    row.appendChild(actions);
+    container.appendChild(row);
+  });
+}
+
+/**
+ * Debounce the user search box and trigger a fresh fetch when idle.
+ * Dependencies: `usersState`, `USER_PAGE_SIZE`, and the search input bound via
+ * `wireUsersControls()`.
+ * Code customers: input event listeners attached to the search field.
+ * Used variables/origin: updates `usersState.searchTerm` from DOM input values
+ * before calling fetchUsers().
+ */
+function scheduleUserSearch(term) {
+  if (usersState.debounce) {
+    clearTimeout(usersState.debounce);
+  }
+  usersState.debounce = setTimeout(() => {
+    usersState.searchTerm = term.trim();
+    usersState.page = 0;
+    fetchUsers();
+  }, 250);
+}
+
+/**
+ * Fetch users for the active channel with client-side search and paging.
+ * Dependencies: requires `channelName`, global `API`, `filterVisibleUsers`,
+ * and pagination state in `usersState`.
+ * Code customers: selectChannel() load flow, pagination buttons, and priority
+ * point adjustments that refresh the list after mutations.
+ * Used variables/origin: consumes query parameters (`searchTerm`, `page`) and
+ * backend-provided totals/owner login metadata to keep exclusions in sync.
+ */
+async function fetchUsers() {
+  if (!channelName) { return; }
+  const encodedChannel = encodeURIComponent(channelName);
+  const params = new URLSearchParams({
+    limit: `${USER_PAGE_SIZE}`,
+    offset: `${usersState.page * USER_PAGE_SIZE}`,
+  });
+  if (usersState.searchTerm) {
+    params.set('search', usersState.searchTerm);
+  }
+  const resp = await fetch(`${API}/channels/${encodedChannel}/users?${params}`, { credentials: 'include' });
+  if (!resp.ok) { return; }
+  const payload = await resp.json();
+  if (payload && typeof payload.owner_login === 'string') {
+    usersState.ownerLogin = payload.owner_login;
+  }
+  const items = Array.isArray(payload?.items) ? payload.items : [];
+  const visible = filterVisibleUsers(items);
+  const total = typeof payload?.total === 'number' ? payload.total : visible.length;
+  usersState.total = total;
+  const maxPage = Math.max(1, Math.ceil(total / USER_PAGE_SIZE) || 1);
+  if (usersState.page >= maxPage && total > 0) {
+    usersState.page = maxPage - 1;
+    return fetchUsers();
+  }
+  renderUsers(visible);
+  updateUsersPaginationControls();
+}
+
+/**
+ * Adjust a user's priority points then refresh the current page.
+ * Dependencies: relies on `channelName`, backend `/users/{id}/prio`, and
+ * fetchUsers() to reload results.
+ * Code customers: renderUsers() point adjustment buttons.
+ * Used variables/origin: consumes the target user ID and delta provided by
+ * button clicks.
+ */
 async function modPoints(uid, delta) {
   await fetch(`${API}/channels/${channelName}/users/${uid}/prio`, {
     method: 'POST',
@@ -2091,11 +2826,281 @@ async function modPoints(uid, delta) {
   fetchUsers();
 }
 
+/**
+ * Remove a user from the channel and refresh the visible users page.
+ * Dependencies: queue manager API base URL, active `channelName`, and
+ * `showToast`/`fetchUsers` for user feedback and list refresh.
+ * Code customers: delete buttons created in renderUsers().
+ * Used variables/origin: consumes user ID/name from rendered row callbacks and
+ * issues DELETE `/channels/{channel}/users/{user_id}`.
+ */
+async function deleteUser(uid, username, triggerBtn = null) {
+  if (!channelName) { return; }
+  const safeName = typeof username === 'string' && username.trim() ? username.trim() : `#${uid}`;
+  if (!confirm(`Delete user "${safeName}" from this channel?`)) {
+    return;
+  }
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+  }
+  try {
+    const encodedChannel = encodeURIComponent(channelName);
+    const resp = await fetch(`${API}/channels/${encodedChannel}/users/${uid}`, {
+      method: 'DELETE',
+      credentials: 'include',
+    });
+    if (!resp.ok) {
+      const detail = await readErrorDetail(resp, 'Failed to delete user.');
+      throw new Error(detail);
+    }
+    showToast(`Deleted user ${safeName}.`, 'success');
+    await fetchUsers();
+  } catch (e) {
+    console.error('Failed to delete user', e);
+    showToast(e.message || 'Failed to delete user.', 'error');
+  } finally {
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+    }
+  }
+}
+
+/**
+ * Bind search and pagination controls for the Users tab.
+ * Dependencies: DOM nodes with IDs `user-search`, `users-prev`, and
+ * `users-next`, plus the shared `usersState` pagination store.
+ * Code customers: initialization flow at script load so future channel
+ * switches only need to call fetchUsers().
+ * Used variables/origin: mutates `usersState.page` and `usersState.searchTerm`
+ * and reuses current totals to guard pagination bounds.
+ */
+function wireUsersControls() {
+  const searchInput = qs('user-search');
+  if (searchInput) {
+    searchInput.addEventListener('input', (event) => {
+      const term = typeof event?.target?.value === 'string' ? event.target.value : '';
+      scheduleUserSearch(term);
+    });
+  }
+  const prev = qs('users-prev');
+  if (prev) {
+    prev.onclick = () => {
+      if (usersState.page <= 0) { return; }
+      usersState.page -= 1;
+      fetchUsers();
+    };
+  }
+  const next = qs('users-next');
+  if (next) {
+    next.onclick = () => {
+      const maxPage = Math.max(1, Math.ceil(usersState.total / USER_PAGE_SIZE) || 1);
+      if (usersState.page + 1 >= maxPage) { return; }
+      usersState.page += 1;
+      fetchUsers();
+    };
+  }
+}
+
+/**
+ * Fetch raw channel settings for the active channel from the backend.
+ * Dependencies: requires `channelName` and API origin, and calls `/channels/{channel}/settings`.
+ * Code customers: settings tab renderer and quick-controls sync layer.
+ * Used variables/origin: reads global `channelName` set by selectChannel() and returns backend JSON payload.
+ */
+async function fetchChannelSettings() {
+  if (!channelName) { return null; }
+  const encoded = encodeURIComponent(channelName);
+  const resp = await fetch(`${API}/channels/${encoded}/settings`, { credentials: 'include' });
+  if (!resp.ok) { return null; }
+  return resp.json();
+}
+
 // ===== Settings view =====
+/**
+ * Determine whether a setting should be disabled due to missing Twitch scopes.
+ * Dependencies: mirrors existing scope-gating logic via getMissingScopesForSetting() and formatScopeWarning().
+ * Code customers: settings tab rows and queue quick-controls strip so both surfaces behave the same.
+ * Used variables/origin: derives missing scopes from channelScopeInfo data loaded by loadChannelScopes().
+ */
+function resolveScopeGateMeta(key, baseMeta = {}) {
+  const meta = { ...baseMeta };
+  const missingScopes = getMissingScopesForSetting(key);
+  if (!missingScopes.length) {
+    return meta;
+  }
+  meta.disabled = true;
+  meta.missingScopes = missingScopes;
+  const scopeMessage = formatScopeWarning(key);
+  if (scopeMessage) {
+    meta.scopeHint = scopeMessage;
+    if (!meta.disabledReason) {
+      meta.disabledReason = scopeMessage;
+    }
+  }
+  return meta;
+}
+
+/**
+ * Build the compact quick-controls strip displayed above the queue layout.
+ * Dependencies: uses SETTINGS_CONFIG labels, scope-gating helpers, and updateSetting() to persist toggles.
+ * Code customers: renderQuickControls() when queue tab loads and after setting updates.
+ * Used variables/origin: reads current values from `values` (fetched `/settings` payload) and writes through updateSetting().
+ */
+function buildQuickControls(values) {
+  if (!quickControlsContainer) { return; }
+  quickControlsContainer.innerHTML = '';
+  quickControlsContainer.classList.remove('disabled');
+
+  if (!channelName || !values) {
+    const hint = document.createElement('p');
+    hint.className = 'quick-controls-hint muted';
+    hint.textContent = 'Select a channel to use quick queue controls.';
+    quickControlsContainer.appendChild(hint);
+    quickControlsContainer.classList.add('disabled');
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+  QUICK_CONTROL_KEYS.forEach(key => {
+    const baseMeta = SETTINGS_CONFIG[key] || { label: key, onLabel: 'On', offLabel: 'Off' };
+    const meta = resolveScopeGateMeta(key, baseMeta);
+    const item = document.createElement('label');
+    item.className = 'quick-control-item';
+    item.dataset.key = key;
+
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = !!Number(values[key]);
+    input.disabled = !!meta.disabled;
+
+    const labelText = document.createElement('span');
+    labelText.className = 'quick-control-label';
+    labelText.textContent = meta.label || key;
+
+    const stateText = document.createElement('span');
+    stateText.className = 'quick-control-state muted';
+    const onLabel = meta.onLabel || 'On';
+    const offLabel = meta.offLabel || 'Off';
+    const refreshState = () => {
+      stateText.textContent = input.checked ? onLabel : offLabel;
+    };
+    refreshState();
+
+    if (meta.disabledReason) {
+      item.title = meta.disabledReason;
+    }
+    if (meta.scopeHint) {
+      const scopeNote = document.createElement('span');
+      scopeNote.className = 'quick-control-warning muted';
+      scopeNote.textContent = meta.scopeHint;
+      item.appendChild(scopeNote);
+    }
+
+    if (!meta.disabled) {
+      input.addEventListener('change', async () => {
+        const next = input.checked ? 1 : 0;
+        input.disabled = true;
+        const ok = await updateSetting(key, next);
+        if (!ok) {
+          input.checked = !input.checked;
+          refreshState();
+          input.disabled = false;
+          return;
+        }
+      });
+    }
+
+    item.appendChild(input);
+    item.appendChild(labelText);
+    item.appendChild(stateText);
+    fragment.appendChild(item);
+  });
+
+  quickControlsContainer.appendChild(fragment);
+}
+
+/**
+ * Refresh quick-controls with latest backend values without re-rendering settings tab.
+ * Dependencies: uses fetchChannelSettings() and buildQuickControls().
+ * Code customers: queue tab updates, channel selection bootstrap, and updateSetting() success path.
+ * Used variables/origin: stores payload in `quickControlValues` cache for UI refreshes.
+ */
+async function refreshQuickControls() {
+  if (!quickControlsContainer) { return; }
+  const data = await fetchChannelSettings();
+  buildQuickControls(data);
+}
+
+/**
+ * Bucket settings into ordered groups to drive section headings in the UI.
+ * Dependencies: consumes SETTING_GROUP_ORDER, SETTING_GROUP_LABELS, and SETTINGS_CONFIG for metadata.
+ * Code customers: fetchSettings() rendering flow, which builds grouped cards for the settings tab.
+ * Used variables/origin: reads keys from backend `data` payload and aligns them to configured `group` entries, defaulting to `other`.
+ */
 function normaliseSettingOrder(data) {
+  const grouped = {};
+  SETTING_GROUP_ORDER.forEach(groupId => { grouped[groupId] = []; });
+
   const knownKeys = Object.keys(SETTINGS_CONFIG).filter(key => Object.prototype.hasOwnProperty.call(data, key));
+  knownKeys.forEach(key => {
+    const meta = SETTINGS_CONFIG[key] || {};
+    const groupId = SETTING_GROUP_ORDER.includes(meta.group) ? meta.group : 'other';
+    grouped[groupId].push(key);
+  });
+
   const extras = Object.keys(data).filter(key => key !== 'channel_id' && !knownKeys.includes(key));
-  return [...knownKeys, ...extras];
+  if (extras.length) {
+    grouped.other.push(...extras);
+  }
+
+  Object.entries(SETTINGS_CONFIG).forEach(([key, meta]) => {
+    if (!meta?.virtual) { return; }
+    const groupId = SETTING_GROUP_ORDER.includes(meta.group) ? meta.group : 'other';
+    if (!grouped[groupId].includes(key)) {
+      grouped[groupId].push(key);
+    }
+  });
+
+  return grouped;
+}
+
+/**
+ * Build a section element containing grouped setting rows and an accessible heading.
+ * Dependencies: relies on SETTINGS_CONFIG metadata, SETTING_GROUP_LABELS for titles, and scope helpers (getMissingScopesForSetting/formatScopeWarning).
+ * Code customers: fetchSettings(), which loops groups to append populated sections.
+ * Used variables/origin: pulls values from the provided `data` object alongside the active channel's scope state.
+ */
+function buildSettingGroupSection(groupId, keys, data) {
+  const section = document.createElement('section');
+  section.className = 'settings-section';
+
+  const header = document.createElement('div');
+  header.className = 'section-header';
+  const title = document.createElement('h3');
+  title.className = 'section-title';
+  title.textContent = SETTING_GROUP_LABELS[groupId] || SETTING_GROUP_LABELS.other;
+  header.appendChild(title);
+  section.appendChild(header);
+
+  const body = document.createElement('div');
+  body.className = 'settings-group';
+
+  keys.forEach(key => {
+    if (key === 'channel_id') { return; }
+    const baseMeta = SETTINGS_CONFIG[key] || { type: typeof data[key] === 'number' ? 'number' : 'text', label: key };
+    const meta = resolveScopeGateMeta(key, baseMeta);
+    const row = buildSettingRow(key, data[key], meta);
+    if (row) {
+      body.appendChild(row);
+    }
+  });
+
+  if (!body.childNodes.length) {
+    return null;
+  }
+
+  section.appendChild(body);
+  return section;
 }
 
 function buildSettingRow(key, value, meta) {
@@ -2113,6 +3118,12 @@ function buildSettingRow(key, value, meta) {
     desc.className = 'muted';
     desc.textContent = meta.description;
     info.appendChild(desc);
+  }
+  if (meta.missingScopes && meta.missingScopes.length) {
+    const scopeNote = document.createElement('p');
+    scopeNote.className = 'muted scope-warning';
+    scopeNote.textContent = meta.scopeHint || formatScopeWarning(key);
+    info.appendChild(scopeNote);
   }
   row.appendChild(info);
 
@@ -2133,8 +3144,135 @@ function buildSettingRow(key, value, meta) {
   return row;
 }
 
+/**
+ * Build a select element from explicit option items for bot verbosity controls.
+ * Dependencies: receives pre-filtered `options` from getBotControlOptions() and caller-provided selection handlers.
+ * Code customers: header verbosity selector and settings bot message-level row.
+ * Used variables/origin: uses caller-provided options/current value and optional disabled title text.
+ */
+function createBotControlDropdown({
+  options,
+  currentValue,
+  onSelection,
+  disabled = false,
+  disabledTitle = '',
+}) {
+  const select = document.createElement('select');
+  select.className = 'bot-control-select';
+  options.forEach(option => {
+    const opt = document.createElement('option');
+    opt.value = option.value;
+    opt.textContent = option.label;
+    select.appendChild(opt);
+  });
+
+  if (options.some(option => option.value === currentValue)) {
+    select.value = currentValue;
+  } else if (options[0]?.value) {
+    select.value = options[0].value;
+  }
+
+  select.disabled = disabled || !options.length;
+  if (select.disabled && disabledTitle) {
+    select.title = disabledTitle;
+  }
+  if (typeof onSelection === 'function' && !select.disabled) {
+    select.addEventListener('change', event => onSelection(event, select));
+  }
+  return select;
+}
+
+/**
+ * Build settings-row bot controls (connection toggle or verbosity select).
+ * Dependencies: uses createBotControlDropdown(), getBotControlOptions(), applyBotConnectionSelection(), and applyBotMessageLevelSelection().
+ * Code customers: createSettingControl() for `bot-connection` and `bot-message-level` row types.
+ * Used variables/origin: derives join state from `getChannelInfo(channelName)` and reads per-row setting defaults from settings payload.
+ */
+function createBotSettingControl({ controlType, value, meta }) {
+  const channelInfo = getChannelInfo(channelName);
+  const isConnectionControl = controlType === 'bot-connection';
+  if (isConnectionControl) {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'setting-toggle';
+    const switchLabel = document.createElement('label');
+    switchLabel.className = 'toggle-switch';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = !!channelInfo?.join_active;
+    input.setAttribute('aria-label', meta.label || 'Bot connection');
+    if (meta.disabled) {
+      input.disabled = true;
+    }
+    const slider = document.createElement('span');
+    slider.className = 'toggle-slider';
+    switchLabel.appendChild(input);
+    switchLabel.appendChild(slider);
+    const state = document.createElement('span');
+    state.className = 'toggle-state';
+    const onLabel = meta.onLabel || 'Connected';
+    const offLabel = meta.offLabel || 'Disconnected';
+    const refreshState = () => {
+      state.textContent = input.checked ? onLabel : offLabel;
+    };
+    refreshState();
+    wrapper.appendChild(switchLabel);
+    wrapper.appendChild(state);
+    if (!meta.disabled) {
+      input.addEventListener('change', async () => {
+        const next = input.checked ? 'connect' : 'disconnect';
+        wrapper.classList.add('loading');
+        input.disabled = true;
+        const ok = await applyBotConnectionSelection(next, { refreshSettingsView: false });
+        if (!ok) {
+          input.checked = !input.checked;
+        } else {
+          await fetchSettings();
+        }
+        refreshState();
+        input.disabled = false;
+        wrapper.classList.remove('loading');
+      });
+    }
+    return wrapper;
+  }
+
+  const wrapper = document.createElement('div');
+  wrapper.className = 'setting-select';
+  let currentSelection = typeof value === 'string' ? value : 'normal';
+  const select = createBotControlDropdown({
+    options: getBotControlOptions('verbosity'),
+    currentValue: currentSelection,
+    disabled: !!meta.disabled,
+    disabledTitle: meta.disabledReason || '',
+    onSelection: async (_event, element) => {
+      const next = element.value;
+      if (next === currentSelection) {
+        return;
+      }
+      wrapper.classList.add('loading');
+      element.disabled = true;
+      const ok = await applyBotMessageLevelSelection(next, { refreshSettingsView: false });
+      if (ok) {
+        currentSelection = next;
+        element.value = currentSelection;
+        await fetchSettings();
+      } else {
+        element.value = currentSelection;
+      }
+      element.disabled = !!meta.disabled;
+      wrapper.classList.remove('loading');
+    },
+  });
+  wrapper.appendChild(select);
+  return wrapper;
+}
+
 function createSettingControl(key, value, meta) {
   const type = meta.type || (typeof value === 'number' ? 'number' : 'text');
+  if (type === 'bot-connection' || type === 'bot-message-level') {
+    return createBotSettingControl({ controlType: type, value, meta });
+  }
+
   if (type === 'boolean') {
     const wrapper = document.createElement('div');
     wrapper.className = 'setting-toggle';
@@ -2383,23 +3521,27 @@ function createSettingControl(key, value, meta) {
   return wrapper;
 }
 
+/**
+ * Load settings for the active channel and render them into grouped sections.
+ * Dependencies: depends on `channelName`, SETTING_GROUP_ORDER metadata, and DOM nodes inside the settings tab.
+ * Code customers: channel selection flow, manual refresh actions, and tab entry triggers that populate the settings view.
+ * Used variables/origin: retrieves setting values from `/channels/{channel}/settings` and marries them with group config to build sections.
+ */
 async function fetchSettings() {
   if (!channelName) { return; }
-  const resp = await fetch(`${API}/channels/${channelName}/settings`, { credentials: 'include' });
-  if (!resp.ok) { return; }
-  const data = await resp.json();
+  const data = await fetchChannelSettings();
+  if (!data) { return; }
+  buildQuickControls(data);
   const container = qs('settings');
   if (!container) { return; }
   container.innerHTML = '';
   container.classList.add('settings-list');
   const fragment = document.createDocumentFragment();
-  const orderedKeys = normaliseSettingOrder(data);
-  orderedKeys.forEach(key => {
-    if (key === 'channel_id') { return; }
-    const meta = SETTINGS_CONFIG[key] || { type: typeof data[key] === 'number' ? 'number' : 'text', label: key };
-    const row = buildSettingRow(key, data[key], meta);
-    if (row) {
-      fragment.appendChild(row);
+  const grouped = normaliseSettingOrder(data);
+  SETTING_GROUP_ORDER.forEach(groupId => {
+    const section = buildSettingGroupSection(groupId, grouped[groupId] || [], data);
+    if (section) {
+      fragment.appendChild(section);
     }
   });
   if (!fragment.childNodes.length) {
@@ -2412,8 +3554,22 @@ async function fetchSettings() {
   }
 }
 
+/**
+ * Persist a single setting change for the active channel when permitted by scopes.
+ * Dependencies: needs `channelName`, relies on scope data from loadChannelScopes(), and posts to `/channels/{channel}/settings`.
+ * Code customers: all setting controls generated by buildSettingRow().
+ * Used variables/origin: blocks writes when getMissingScopesForSetting reports absent Twitch scopes tied to pricing features.
+ */
 async function updateSetting(key, value) {
   if (!channelName) { return false; }
+  const missing = getMissingScopesForSetting(key);
+  if (missing.length) {
+    const message = formatScopeWarning(key);
+    if (message) {
+      alert(message);
+    }
+    return false;
+  }
   try {
     const resp = await fetch(`${API}/channels/${channelName}/settings`, {
       method: 'PUT',
@@ -2425,6 +3581,7 @@ async function updateSetting(key, value) {
       const text = await resp.text();
       throw new Error(text || `Request failed with status ${resp.status}`);
     }
+    await refreshQuickControls();
     return true;
   } catch (e) {
     console.error('Failed to update setting', key, e);
@@ -2600,6 +3757,400 @@ function bindChannelKeyControls() {
     });
   }
   resetChannelKeyCard();
+}
+
+/**
+ * Update the message editor action-state and top-line status text.
+ * Dependencies: reads message editor state flags plus message action/status DOM nodes.
+ * Code customers: message editor load/save/reset flows.
+ * Used variables/origin: consumes `messagesBusy`, `messagesDirtyMap`, `channelName`, and `channelScopeInfo`.
+ */
+function updateMessagesActionState() {
+  const canEdit = !!channelName && channelScopeInfo?.authorized === true;
+  const hasDirty = messagesDirtyMap.size > 0;
+  if (messagesSaveBtn) {
+    messagesSaveBtn.disabled = !canEdit || !hasDirty || messagesBusy;
+  }
+  if (messagesResetBtn) {
+    messagesResetBtn.disabled = !canEdit || messagesBusy;
+  }
+  if (!messagesStatusEl) { return; }
+  if (!channelName) {
+    messagesStatusEl.textContent = 'Select a channel to load message templates.';
+    return;
+  }
+  if (channelScopeInfo?.authorized !== true) {
+    messagesStatusEl.textContent = 'Editing is disabled until this channel finishes OAuth authorization.';
+    return;
+  }
+  if (messagesBusy) {
+    messagesStatusEl.textContent = 'Syncing bot messages…';
+    return;
+  }
+  messagesStatusEl.textContent = hasDirty
+    ? `${messagesDirtyMap.size} unsaved message change${messagesDirtyMap.size === 1 ? '' : 's'}.`
+    : 'All message templates are up to date.';
+}
+
+/**
+ * Fetch bot message catalog metadata from the backend.
+ * Dependencies: requires backend API origin and admin/session authorization accepted by `require_token`.
+ * Code customers: message editor bootstrap and refresh flows.
+ * Used variables/origin: reads stable group/level/description metadata from `GET /bot/messages/catalog`.
+ */
+async function fetchBotMessagesCatalog() {
+  const resp = await fetch(`${API}/bot/messages/catalog`, { credentials: 'include' });
+  if (!resp.ok) {
+    throw new Error(`catalog request failed (${resp.status})`);
+  }
+  return resp.json();
+}
+
+/**
+ * Fetch per-channel message template rows from the backend.
+ * Dependencies: requires active `channelName`, API origin, and authenticated request context.
+ * Code customers: message editor render and reset verification flows.
+ * Used variables/origin: reads persisted template/enabled values from `GET /channels/{channel}/bot/messages`.
+ */
+async function fetchChannelBotMessages() {
+  if (!channelName) { return { channel: '', messages: [] }; }
+  const encoded = encodeURIComponent(channelName);
+  const resp = await fetch(`${API}/channels/${encoded}/bot/messages`, { credentials: 'include' });
+  if (!resp.ok) {
+    throw new Error(`channel message request failed (${resp.status})`);
+  }
+  return resp.json();
+}
+
+/**
+ * Persist a bulk message patch for the active channel.
+ * Dependencies: requires `channelName` and accepts message payload compatible with backend bulk schema.
+ * Code customers: save and reset handlers for the message editor.
+ * Used variables/origin: forwards `messages` map and reset flag to `POST /channels/{channel}/bot/messages/bulk`.
+ */
+async function saveChannelBotMessagesBulk(payload) {
+  if (!channelName) {
+    throw new Error('No channel selected.');
+  }
+  const encoded = encodeURIComponent(channelName);
+  const resp = await fetch(`${API}/channels/${encoded}/bot/messages/bulk`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    const text = await resp.text();
+    throw new Error(text || `message save failed (${resp.status})`);
+  }
+  return resp.json();
+}
+
+/**
+ * Extract placeholder names from a Python-style `{placeholder}` template string.
+ * Dependencies: pure parser utility, no remote calls.
+ * Code customers: per-row validation for message template inputs.
+ * Used variables/origin: parses user-edited template text from input values.
+ */
+function extractTemplatePlaceholders(template) {
+  const placeholders = [];
+  const regex = /\{([a-zA-Z_][a-zA-Z0-9_]*)\}/g;
+  let match = regex.exec(template || '');
+  while (match) {
+    placeholders.push(match[1]);
+    match = regex.exec(template || '');
+  }
+  return placeholders;
+}
+
+/**
+ * Validate one edited template against row-specific placeholder rules.
+ * Dependencies: relies on catalog and current row defaults to infer allowed placeholders.
+ * Code customers: inline validation in message editor render and save gating.
+ * Used variables/origin: compares placeholders from current input with placeholders found in the row's persisted baseline template.
+ */
+function validateMessageTemplateRow(rowState) {
+  const template = String(rowState?.template || '');
+  const openCount = (template.match(/\{/g) || []).length;
+  const closeCount = (template.match(/\}/g) || []).length;
+  if (openCount !== closeCount) {
+    return 'Unbalanced template braces. Use `{name}` placeholders.';
+  }
+  const used = new Set(extractTemplatePlaceholders(template));
+  const allowed = new Set(extractTemplatePlaceholders(rowState?.originalTemplate || ''));
+  const invalid = Array.from(used).filter(name => !allowed.has(name));
+  if (invalid.length) {
+    return `Unknown placeholders: ${invalid.map(name => `{${name}}`).join(', ')}.`;
+  }
+  return '';
+}
+
+/**
+ * Build a grouped map from catalog rows using `group` metadata.
+ * Dependencies: consumes backend catalog payload shape.
+ * Code customers: message editor renderer to build grouped cards.
+ * Used variables/origin: groups `catalog.messages` entries by `group` field.
+ */
+function groupCatalogMessages(catalog) {
+  const grouped = new Map();
+  const rows = Array.isArray(catalog?.messages) ? catalog.messages : [];
+  rows.forEach(row => {
+    const group = (row?.group || 'other').toString();
+    if (!grouped.has(group)) {
+      grouped.set(group, []);
+    }
+    grouped.get(group).push(row);
+  });
+  return grouped;
+}
+
+/**
+ * Render the full messages tab with grouped editable rows and inline validation.
+ * Dependencies: requires loaded `messageCatalogData`, `channelMessageRows`, and container DOM nodes.
+ * Code customers: fetchMessagesView(), optimistic rollback paths, and channel switching.
+ * Used variables/origin: combines catalog metadata (`group/level/description`) with per-channel template state.
+ */
+function renderMessagesView() {
+  if (!messagesCatalogEl) { return; }
+  messagesCatalogEl.innerHTML = '';
+  if (!messageCatalogData || !Array.isArray(channelMessageRows) || !channelMessageRows.length) {
+    updateMessagesActionState();
+    return;
+  }
+  const byId = new Map(channelMessageRows.map(row => [row.message_id, row]));
+  const groups = groupCatalogMessages(messageCatalogData);
+  groups.forEach((rows, groupName) => {
+    const groupCard = document.createElement('section');
+    groupCard.className = 'messages-group';
+    const title = document.createElement('h3');
+    title.className = 'messages-group-title';
+    title.textContent = groupName;
+    groupCard.appendChild(title);
+    rows.forEach(meta => {
+      const id = String(meta?.id || '');
+      const savedRow = byId.get(id);
+      if (!savedRow) { return; }
+      const localDirty = messagesDirtyMap.get(id);
+      const rowState = {
+        messageId: id,
+        template: localDirty?.template ?? savedRow.template ?? '',
+        enabled: localDirty?.enabled ?? savedRow.enabled ?? true,
+        originalTemplate: savedRow.template ?? '',
+      };
+      const error = validateMessageTemplateRow(rowState);
+      const wrapper = document.createElement('article');
+      wrapper.className = error ? 'message-row invalid' : 'message-row';
+      const header = document.createElement('div');
+      header.className = 'message-row-header';
+      const heading = document.createElement('h4');
+      heading.className = 'message-row-title';
+      heading.textContent = id;
+      const metaWrap = document.createElement('div');
+      metaWrap.className = 'message-row-meta';
+      const level = document.createElement('span');
+      level.className = 'message-level';
+      level.textContent = meta?.level || 'normal';
+      const enabledLabel = document.createElement('label');
+      enabledLabel.className = 'message-help';
+      const enabledInput = document.createElement('input');
+      enabledInput.type = 'checkbox';
+      enabledInput.checked = rowState.enabled === true;
+      enabledInput.disabled = messagesBusy || !channelName || channelScopeInfo?.authorized !== true;
+      enabledInput.addEventListener('change', () => {
+        const baselineEnabled = savedRow.enabled === true;
+        const baselineTemplate = savedRow.template ?? '';
+        const nextEnabled = enabledInput.checked;
+        const nextTemplate = input.value;
+        if (nextEnabled === baselineEnabled && nextTemplate === baselineTemplate) {
+          messagesDirtyMap.delete(id);
+        } else {
+          messagesDirtyMap.set(id, { template: nextTemplate, enabled: nextEnabled });
+        }
+        renderMessagesView();
+      });
+      enabledLabel.append(enabledInput, document.createTextNode(' enabled'));
+      metaWrap.append(level, enabledLabel);
+      header.append(heading, metaWrap);
+      const desc = document.createElement('div');
+      desc.className = 'message-help';
+      desc.textContent = meta?.description || 'No description provided.';
+      const input = document.createElement('input');
+      input.className = error ? 'message-template-input invalid' : 'message-template-input';
+      input.type = 'text';
+      input.value = rowState.template;
+      input.disabled = messagesBusy || !channelName || channelScopeInfo?.authorized !== true;
+      input.placeholder = meta?.template_key ? `Default key: ${meta.template_key}` : '';
+      input.addEventListener('input', () => {
+        const baselineTemplate = savedRow.template ?? '';
+        const baselineEnabled = savedRow.enabled === true;
+        const nextTemplate = input.value;
+        const nextEnabled = enabledInput.checked;
+        if (nextTemplate === baselineTemplate && nextEnabled === baselineEnabled) {
+          messagesDirtyMap.delete(id);
+        } else {
+          messagesDirtyMap.set(id, { template: nextTemplate, enabled: nextEnabled });
+        }
+        const nextError = validateMessageTemplateRow({
+          messageId: id,
+          template: nextTemplate,
+          enabled: nextEnabled,
+          originalTemplate: baselineTemplate,
+        });
+        errorEl.textContent = nextError;
+        input.classList.toggle('invalid', !!nextError);
+        wrapper.classList.toggle('invalid', !!nextError);
+        updateMessagesActionState();
+      });
+      const placeholders = extractTemplatePlaceholders(savedRow.template || '');
+      const help = document.createElement('div');
+      help.className = 'message-help';
+      help.textContent = placeholders.length
+        ? `Allowed placeholders: ${placeholders.map(name => `{${name}}`).join(', ')}`
+        : 'This message does not use placeholders.';
+      const errorEl = document.createElement('div');
+      errorEl.className = 'message-error';
+      errorEl.textContent = error;
+      wrapper.append(header, desc, input, help, errorEl);
+      groupCard.appendChild(wrapper);
+    });
+    messagesCatalogEl.appendChild(groupCard);
+  });
+  updateMessagesActionState();
+}
+
+/**
+ * Load message catalog + channel row data and render the messages editor tab.
+ * Dependencies: requires active channel selection and both message endpoints.
+ * Code customers: messages tab routing and channel switching.
+ * Used variables/origin: refreshes `messageCatalogData`, `channelMessageRows`, and clears local dirty state.
+ */
+async function fetchMessagesView() {
+  if (!messagesCatalogEl) { return; }
+  if (!channelName) {
+    messageCatalogData = null;
+    channelMessageRows = [];
+    messagesDirtyMap.clear();
+    renderMessagesView();
+    return;
+  }
+  messagesBusy = true;
+  updateMessagesActionState();
+  try {
+    const [catalog, channelRowsPayload] = await Promise.all([
+      messageCatalogData ? Promise.resolve(messageCatalogData) : fetchBotMessagesCatalog(),
+      fetchChannelBotMessages(),
+    ]);
+    messageCatalogData = catalog;
+    channelMessageRows = Array.isArray(channelRowsPayload?.messages) ? channelRowsPayload.messages : [];
+    messagesDirtyMap.clear();
+    renderMessagesView();
+  } catch (err) {
+    console.error('Failed to load bot messages view', err);
+    if (messagesStatusEl) {
+      messagesStatusEl.textContent = 'Unable to load message templates right now.';
+    }
+    showToast('Unable to load bot message templates.', 'error');
+  } finally {
+    messagesBusy = false;
+    updateMessagesActionState();
+  }
+}
+
+/**
+ * Save all edited message rows with optimistic UI and rollback on failure.
+ * Dependencies: uses local dirty map, validation helper, and bulk backend save endpoint.
+ * Code customers: Save button in messages tab.
+ * Used variables/origin: commits pending entries from `messagesDirtyMap` to `/channels/{channel}/bot/messages/bulk`.
+ */
+async function saveMessagesChanges() {
+  if (!channelName || messagesDirtyMap.size === 0 || messagesBusy) { return; }
+  const pendingEntries = Array.from(messagesDirtyMap.entries());
+  for (const [messageId, patch] of pendingEntries) {
+    const saved = channelMessageRows.find(row => row.message_id === messageId);
+    const rowError = validateMessageTemplateRow({
+      messageId,
+      template: patch.template,
+      enabled: patch.enabled,
+      originalTemplate: saved?.template || '',
+    });
+    if (rowError) {
+      showToast(`Fix validation errors before saving (${messageId}).`, 'error');
+      renderMessagesView();
+      return;
+    }
+  }
+  const snapshotRows = channelMessageRows.map(row => ({ ...row }));
+  pendingEntries.forEach(([messageId, patch]) => {
+    const target = channelMessageRows.find(row => row.message_id === messageId);
+    if (target) {
+      target.template = patch.template;
+      target.enabled = patch.enabled === true;
+    }
+  });
+  messagesBusy = true;
+  updateMessagesActionState();
+  renderMessagesView();
+  try {
+    const payload = {
+      messages: Object.fromEntries(pendingEntries.map(([id, patch]) => [id, { template: patch.template, enabled: patch.enabled === true }])),
+      reset_to_defaults: false,
+    };
+    const savedPayload = await saveChannelBotMessagesBulk(payload);
+    channelMessageRows = Array.isArray(savedPayload?.messages) ? savedPayload.messages : channelMessageRows;
+    messagesDirtyMap.clear();
+    showToast('Bot message templates saved.', 'success');
+  } catch (err) {
+    console.error('Failed to save message templates', err);
+    channelMessageRows = snapshotRows;
+    showToast('Save failed. Changes were rolled back.', 'error');
+  } finally {
+    messagesBusy = false;
+    renderMessagesView();
+  }
+}
+
+/**
+ * Reset all message templates to backend defaults for the active channel.
+ * Dependencies: requires confirmation dialog and bulk backend save endpoint.
+ * Code customers: Reset button in messages tab.
+ * Used variables/origin: sends `{ reset_to_defaults: true }` and refreshes editor rows.
+ */
+async function resetMessagesToDefaults() {
+  if (!channelName || messagesBusy) { return; }
+  const ok = window.confirm('Reset all bot message templates to defaults for this channel?');
+  if (!ok) { return; }
+  const snapshotRows = channelMessageRows.map(row => ({ ...row }));
+  messagesBusy = true;
+  updateMessagesActionState();
+  try {
+    const savedPayload = await saveChannelBotMessagesBulk({ reset_to_defaults: true, messages: {} });
+    channelMessageRows = Array.isArray(savedPayload?.messages) ? savedPayload.messages : [];
+    messagesDirtyMap.clear();
+    showToast('Bot message templates reset to defaults.', 'success');
+  } catch (err) {
+    console.error('Failed to reset message templates', err);
+    channelMessageRows = snapshotRows;
+    showToast('Reset failed. Existing templates were kept.', 'error');
+  } finally {
+    messagesBusy = false;
+    renderMessagesView();
+  }
+}
+
+/**
+ * Wire save/reset controls for the messages editor tab.
+ * Dependencies: expects message action buttons to exist in the DOM.
+ * Code customers: global UI bootstrap.
+ * Used variables/origin: delegates button clicks to save/reset helpers.
+ */
+function bindMessagesControls() {
+  if (messagesSaveBtn) {
+    messagesSaveBtn.addEventListener('click', saveMessagesChanges);
+  }
+  if (messagesResetBtn) {
+    messagesResetBtn.addEventListener('click', resetMessagesToDefaults);
+  }
+  updateMessagesActionState();
 }
 
 // ===== Overlay builder =====
@@ -2856,17 +4407,55 @@ function initOverlayBuilder() {
 }
 
 bindChannelKeyControls();
+bindMessagesControls();
+bindStreamerbotControls();
 initOverlayBuilder();
 renderStreamerbotShortcuts();
 
 // ===== Landing page & login =====
+/**
+ * Assemble the Twitch OAuth scopes requested during channel login.
+ * Dependencies: relies on getOwnerScopes() (system config) and the default
+ * channel scope list to ensure new pricing permissions are requested.
+ * Code customers: Queue Manager login button click handler and scope explainer
+ * rendered on the landing page.
+ * Used variables/origin: combines owner-configured scopes with defaults and
+ * appends user:read:email when missing.
+ */
 function buildLoginScopes() {
   const configured = getOwnerScopes();
-  const scopes = configured.length ? configured : ['channel:bot', 'channel:read:subscriptions', 'channel:read:vips'];
+  const scopes = configured.length ? configured : [
+    'channel:bot',
+    'channel:read:subscriptions',
+    'channel:read:vips',
+    'bits:read',
+    'moderator:read:followers',
+  ];
   if (!scopes.includes('user:read:email')) {
     scopes.push('user:read:email');
   }
   return scopes;
+}
+
+/**
+ * Render the OAuth scopes requested during login so channel owners can review
+ * pricing-related permissions before authorizing.
+ * Dependencies: uses buildLoginScopes() for the finalized list and the
+ * login-scope-list element in the landing view.
+ * Code customers: Queue Manager landing page.
+ * Used variables/origin: writes list items based on the scope names returned
+ * from buildLoginScopes().
+ */
+function renderLoginScopes() {
+  const list = qs('login-scope-list');
+  if (!list) { return; }
+  list.innerHTML = '';
+  const scopes = buildLoginScopes();
+  scopes.forEach(scope => {
+    const item = document.createElement('li');
+    item.textContent = scope;
+    list.appendChild(item);
+  });
 }
 
 const loginButton = qs('login-btn');
@@ -2887,8 +4476,41 @@ if (loginButton) {
 
 async function updateRegButton() {
   const btn = qs('reg-btn');
+  const controlHost = qs('bot-control-host');
+  const renderHeaderBotControl = (channelInfo) => {
+    if (!controlHost) { return; }
+    controlHost.innerHTML = '';
+    if (!channelName || !channelInfo || !channelInfo.authorized) { return; }
+    let currentValue = channelInfo.bot_message_level || 'normal';
+    const disabledTitle = 'Connect bot in Settings to change verbosity.';
+    const select = createBotControlDropdown({
+      options: getBotControlOptions('verbosity'),
+      currentValue,
+      disabled: !channelInfo.join_active,
+      disabledTitle: !channelInfo.join_active ? disabledTitle : '',
+      onSelection: async (_event, element) => {
+        const previous = currentValue;
+        element.disabled = true;
+        const ok = await applyBotMessageLevelSelection(element.value);
+        if (!ok) {
+          element.value = previous;
+        } else {
+          currentValue = element.value;
+        }
+        element.disabled = !channelInfo.join_active;
+      },
+    });
+    if (!channelInfo.join_active) {
+      select.title = disabledTitle;
+      controlHost.title = disabledTitle;
+    } else {
+      controlHost.title = '';
+    }
+    controlHost.appendChild(select);
+  };
   if (!userLogin || !btn) {
     if (btn) { btn.style.display = 'none'; }
+    if (controlHost) { controlHost.innerHTML = ''; }
     channelsCache = [];
     updateBotStatusBadge(null);
     return;
@@ -2897,6 +4519,7 @@ async function updateRegButton() {
     const resp = await fetch(`${API}/channels`, { credentials: 'include' });
     if (!resp.ok) {
       btn.style.display = 'none';
+      if (controlHost) { controlHost.innerHTML = ''; }
       channelsCache = [];
       updateBotStatusBadge(null);
       return;
@@ -2904,7 +4527,9 @@ async function updateRegButton() {
     const rawList = await resp.json();
     const list = Array.isArray(rawList) ? rawList : [];
     channelsCache = list;
-    updateBotStatusBadge(getChannelInfo(channelName));
+    const activeChannelInfo = getChannelInfo(channelName);
+    updateBotStatusBadge(activeChannelInfo);
+    renderHeaderBotControl(activeChannelInfo);
     const found = list.find(ch => ch.channel_name.toLowerCase() === userLogin.toLowerCase());
     const startChannelAuth = async () => {
       const returnUrl = window.location.href.split('#')[0];
@@ -2927,64 +4552,82 @@ async function updateRegButton() {
     };
 
     if (found && found.authorized) {
-      const channel = found.channel_name;
-      const joinActive = !!found.join_active;
-      btn.textContent = joinActive ? 'mute the bot' : 'join the bot to chat';
-      btn.onclick = async () => {
-        btn.disabled = true;
-        const desired = joinActive ? 0 : 1;
-        const encodedChannel = encodeURIComponent(channel);
-        try {
-          const toggleResp = await fetch(`${API}/channels/${encodedChannel}?join_active=${desired}`, {
-            method: 'PUT',
-            credentials: 'include'
-          });
-          if (!toggleResp.ok) {
-            throw new Error(`toggle failed with status ${toggleResp.status}`);
-          }
-          const queueState = joinActive ? 1 : 0;
-          try {
-            await fetch(`${API}/channels/${encodedChannel}/settings`, {
-              method: 'POST',
-              body: JSON.stringify({ queue_closed: queueState }),
-              headers: { 'Content-Type': 'application/json' },
-              credentials: 'include'
-            });
-          } catch (e) {
-            console.warn('Failed to update queue mute state', e);
-          }
-        } catch (e) {
-          console.error('Failed to update bot join status', e);
-          alert('Unable to update the bot status. Please try again.');
-        } finally {
-          btn.disabled = false;
-          updateRegButton();
-        }
-      };
+      btn.style.display = 'none';
     } else {
       btn.textContent = found ? 'authorize the bot for your channel' : 'register your channel';
       btn.onclick = startChannelAuth;
+      btn.style.display = '';
     }
-    btn.style.display = '';
   } catch (e) {
     btn.style.display = 'none';
+    if (controlHost) { controlHost.innerHTML = ''; }
     channelsCache = [];
     updateBotStatusBadge(null);
   }
 }
 
+/**
+ * Fetch the authorized scopes for the active channel from the backend.
+ * Dependencies: relies on `channelName` being set plus the `/channels/{channel}/oauth` endpoint and global API origin.
+ * Code customers: selectChannel() flow and scope-aware controls that disable pricing settings when permissions are missing.
+ * Used variables/origin: populates `channelScopeInfo` using backend-returned scopes and owner login metadata.
+ */
+async function loadChannelScopes() {
+  if (!channelName) {
+    channelScopeInfo = { scopes: [], owner: null, authorized: false, fetched: false };
+    return channelScopeInfo;
+  }
+  const encoded = encodeURIComponent(channelName);
+  channelScopeInfo = { scopes: [], owner: null, authorized: false, fetched: false };
+  try {
+    const resp = await fetch(`${API}/channels/${encoded}/oauth`, { credentials: 'include' });
+    if (!resp.ok) {
+      throw new Error(`status ${resp.status}`);
+    }
+    const payload = await resp.json();
+    const scopes = Array.isArray(payload?.scopes)
+      ? payload.scopes.filter(scope => typeof scope === 'string').map(scope => scope.trim()).filter(Boolean)
+      : [];
+    channelScopeInfo = {
+      scopes,
+      owner: typeof payload?.owner_login === 'string' ? payload.owner_login : null,
+      authorized: payload?.authorized === true,
+      fetched: true,
+    };
+    usersState.ownerLogin = channelScopeInfo.owner || usersState.ownerLogin;
+  } catch (err) {
+    console.error('Failed to load channel scopes', err);
+    channelScopeInfo = { scopes: [], owner: null, authorized: false, fetched: false };
+  }
+  return channelScopeInfo;
+}
+
 function selectChannel(ch) {
   channelName = ch;
+  messagesDirtyMap.clear();
+  channelMessageRows = [];
+  buildQuickControls(null);
   qs('ch-badge').textContent = `channel: ${channelName}`;
   updateBotStatusBadge(getChannelInfo(channelName));
   updateLoginStatus();
   resetChannelKeyCard();
   qs('landing').style.display = 'none';
   qs('app').style.display = '';
+  usersState.page = 0;
+  usersState.total = 0;
+  usersState.searchTerm = '';
+  usersState.ownerLogin = channelScopeInfo?.owner || null;
+  const userSearchInput = qs('user-search');
+  if (userSearchInput) {
+    userSearchInput.value = '';
+  }
+  updateUsersPaginationControls();
   fetchQueue();
   fetchPlaylists();
   fetchUsers();
-  fetchSettings();
+  loadChannelScopes()
+    .then(() => Promise.all([fetchSettings(), fetchMessagesView()]))
+    .catch(() => Promise.all([fetchSettings(), fetchMessagesView()]));
   updateOverlayBuilder();
   clearEventFeed();
   connectQueueStream();
@@ -3066,6 +4709,21 @@ function updateEventStatus(text, status) {
 }
 
 /**
+ * Build a streamer.bot shortcut URL, appending the channel key only when required.
+ * Dependencies: Consumes shortcut metadata, backend base URL, encoded channel name, and cached channel key token.
+ * Code customers: streamer.bot shortcut rendering and copy actions.
+ * Used variables/origin: Uses `encodedChannel` from the active selection and `encodedKey` from channel key fetches.
+ */
+function buildStreamerbotShortcutUrl(shortcut, { apiBase, encodedChannel, encodedKey }) {
+  if (!shortcut || typeof shortcut.path !== 'function') { return ''; }
+  const base = shortcut.path({ apiBase, encodedChannel, encodedKey });
+  if (!base) { return ''; }
+  if (!shortcut.requiresChannelKey) { return base; }
+  const joiner = base.includes('?') ? '&' : '?';
+  return `${base}${joiner}channel_key=${encodedKey}`;
+}
+
+/**
  * Render streamer.bot helper URLs based on the selected channel and channel key.
  * Dependencies: Uses `API`, `channelName`, `channelKeyValue`, and DOM refs for the shortcut card and notes textarea.
  * Code customers: streamer.bot section in the Events tab.
@@ -3089,15 +4747,29 @@ function renderStreamerbotShortcuts() {
 
   if (!hasChannel || !apiBase) {
     streamerbotShortcutStatus.textContent = 'Select a channel to generate shortcuts.';
+    if (streamerbotLoadKeyBtn) {
+      streamerbotLoadKeyBtn.disabled = true;
+      streamerbotLoadKeyBtn.hidden = false;
+    }
+    if (streamerbotShortcutFooter) {
+      streamerbotShortcutFooter.textContent = '';
+    }
     return;
   }
 
-  streamerbotShortcutStatus.textContent = channelKeyValue
-    ? 'Using the loaded channel API key.'
-    : 'Load the channel key in Settings to swap out the placeholder token.';
+  const hasKey = !!channelKeyValue;
+  streamerbotShortcutStatus.textContent = hasKey
+    ? 'Using the loaded channel API key when required.'
+    : 'Using a placeholder token; load the channel key to fill secured endpoints.';
+
+  if (streamerbotLoadKeyBtn) {
+    streamerbotLoadKeyBtn.disabled = channelKeyBusy;
+    streamerbotLoadKeyBtn.hidden = hasKey;
+    streamerbotLoadKeyBtn.textContent = channelKeyBusy ? 'Loading…' : 'Load channel key';
+  }
 
   STREAMERBOT_SHORTCUTS.forEach(shortcut => {
-    const url = shortcut.buildUrl({ apiBase, encodedChannel, encodedKey });
+    const url = buildStreamerbotShortcutUrl(shortcut, { apiBase, encodedChannel, encodedKey });
     const row = document.createElement('div');
     row.className = 'streamerbot-shortcut';
 
@@ -3113,6 +4785,11 @@ function renderStreamerbotShortcuts() {
     desc.className = 'streamerbot-shortcut-desc';
     desc.textContent = shortcut.description;
     info.appendChild(desc);
+
+    const output = document.createElement('p');
+    output.className = 'streamerbot-shortcut-desc muted';
+    output.textContent = shortcut.responseHint;
+    info.appendChild(output);
 
     const urlLabel = document.createElement('code');
     urlLabel.className = 'streamerbot-shortcut-url';
@@ -3132,6 +4809,24 @@ function renderStreamerbotShortcuts() {
     row.appendChild(info);
     row.appendChild(actions);
     streamerbotShortcutList.appendChild(row);
+  });
+
+  if (streamerbotShortcutFooter) {
+    streamerbotShortcutFooter.textContent = STREAMERBOT_SHORTCUT_SUMMARY;
+  }
+}
+
+/**
+ * Bind streamer.bot shortcut controls to reuse the settings channel key loader flow.
+ * Dependencies: Relies on the load key button element and the shared `requestChannelKey` helper.
+ * Code customers: Events tab shortcut list so streamer.bot users can fetch the key inline.
+ * Used variables/origin: Consumes `streamerbotLoadKeyBtn` and updates shortcut rendering after key retrieval.
+ */
+function bindStreamerbotControls() {
+  if (!streamerbotLoadKeyBtn) { return; }
+  streamerbotLoadKeyBtn.addEventListener('click', async () => {
+    await requestChannelKey();
+    renderStreamerbotShortcuts();
   });
 }
 
@@ -3370,6 +5065,7 @@ async function bootstrap() {
 
   try {
     await loadSystemConfig();
+    renderLoginScopes();
     showSetupGuard('');
   } catch (err) {
     showSetupGuard('Unable to load deployment configuration. Please try again later or finish the setup in the admin panel.');

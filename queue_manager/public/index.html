@@ -25,18 +25,24 @@
   <div class="dev-stamp" id="qm-landing-dev-stamp" hidden aria-hidden="true">DEV</div>
   <h1>ALPEN.BOT SONGQ</h1>
   <button id="login-btn">log in with Twitch</button>
+  <div class="login-scope-blurb">
+    <div class="login-scope-title">Permissions requested during login</div>
+    <ul id="login-scope-list" class="login-scope-list"></ul>
+    <p class="login-scope-note">Pricing features require bits and follower access; reauthorize if you see missing permissions.</p>
+  </div>
   <div id="channel-list" class="channel-list"></div>
 </div>
 
 <div id="app" style="display:none">
-  <div class="wrap">
-    <div class="header">
-      <div class="brand">Queue Manager</div>
-      <span id="ch-badge" class="badge">channel: ?</span>
-      <span id="bot-status" class="badge" hidden>bot: unknown</span>
-      <button id="reg-btn" style="display:none"></button>
-      <div class="dev-stamp" id="qm-app-dev-stamp" hidden aria-hidden="true">DEV</div>
-    </div>
+    <div class="wrap">
+      <div class="header">
+        <div class="brand">Queue Manager</div>
+        <span id="ch-badge" class="badge">channel: ?</span>
+        <span id="bot-status" class="badge" hidden>bot: unknown</span>
+        <div id="bot-control-host" class="bot-control-host"></div>
+        <button id="reg-btn" style="display:none"></button>
+        <div class="dev-stamp" id="qm-app-dev-stamp" hidden aria-hidden="true">DEV</div>
+      </div>
 
     <div class="grid">
       <div class="card">
@@ -45,12 +51,14 @@
           <button id="tab-playlists" class="tab">Playlists</button>
           <button id="tab-users" class="tab">Users</button>
           <button id="tab-settings" class="tab">Settings</button>
+          <button id="tab-messages" class="tab">Messages</button>
           <button id="tab-events" class="tab">streamer.bot</button>
           <button id="tab-overlays" class="tab">Overlays</button>
           <button id="tab-dev" class="tab" hidden>Dev</button>
         </div>
 
         <div id="queue-view">
+          <div id="quick-controls" class="quick-controls" aria-label="Queue quick controls"></div>
           <div class="queue-layout">
             <div class="preview-column">
               <div class="preview-card">
@@ -92,7 +100,6 @@
           </div>
           <div class="footer">
             <button id="archive-btn">Archive Stream</button>
-            <button id="mute-btn">Toggle Requests</button>
           </div>
         </div>
 
@@ -148,28 +155,61 @@
 
         <div id="users-view" style="display:none">
           <h2>Users</h2>
-          <div id="users" class="queue"></div>
+          <div class="users-controls">
+            <label class="users-search-label" for="user-search">Search users</label>
+            <input id="user-search" type="search" placeholder="Search usernames" autocomplete="off" />
+          </div>
+          <div class="users-pagination">
+            <button id="users-prev" type="button">Previous</button>
+            <span id="users-page" class="muted" role="status" aria-live="polite"></span>
+            <button id="users-next" type="button">Next</button>
+          </div>
+          <div id="users-legend" class="users-legend" role="list" aria-label="User badge legend"></div>
+          <div id="users" class="users-list"></div>
         </div>
 
         <div id="settings-view" style="display:none">
           <h2>Settings</h2>
-          <div id="channel-key-card" class="channel-key-card">
-            <div class="channel-key-header">
-              <div class="channel-key-info">
-                <h3 class="channel-key-title">Channel API key</h3>
-                <p class="muted">Share this secret only with trusted tools. Add it to channel-safe API calls as the <code>X-Channel-Key</code> header or a <code>channel_key</code> query parameter.</p>
-                <p class="muted channel-key-hint">Queue Manager uses <code>BACKEND_URL</code> and <code>TWITCH_SCOPES</code> from <code>public/config.js</code> to reach the endpoints above.</p>
-              </div>
-              <div class="channel-key-actions">
-                <button id="channel-key-show" type="button">Show key</button>
-                <button id="channel-key-copy" type="button" disabled>Copy</button>
-                <button id="channel-key-regenerate" type="button">Regenerate</button>
+          <p class="muted">Tune queue caps here to auto-pause intake when the backlog is full. Settings are grouped into sections like Main Queue Controls, Queue Caps, and API Key so you can skim quickly. Hitting the overall cap will temporarily close requests and broadcast a queue status notice to overlays.</p>
+          <section class="settings-section">
+            <div class="section-header">
+              <h3 class="section-title">API Key</h3>
+            </div>
+            <div class="settings-group">
+              <div id="channel-key-card" class="channel-key-card">
+                <div class="channel-key-header">
+                  <div class="channel-key-info">
+                    <h3 class="channel-key-title">Channel API key</h3>
+                    <p class="muted">Share this secret only with trusted tools. Add it to channel-safe API calls as the <code>X-Channel-Key</code> header or a <code>channel_key</code> query parameter.</p>
+                    <p class="muted channel-key-hint">Queue Manager uses <code>BACKEND_URL</code> and <code>TWITCH_SCOPES</code> from <code>public/config.js</code> to reach the endpoints above.</p>
+                  </div>
+                  <div class="channel-key-actions">
+                    <button id="channel-key-show" type="button">Show key</button>
+                    <button id="channel-key-copy" type="button" disabled>Copy</button>
+                    <button id="channel-key-regenerate" type="button">Regenerate</button>
+                  </div>
+                </div>
+                <div id="channel-key-secret" class="channel-key-secret" aria-live="polite">Select a channel to load its key.</div>
+                <div id="channel-key-status" class="channel-key-status muted" role="status"></div>
               </div>
             </div>
-            <div id="channel-key-secret" class="channel-key-secret" aria-live="polite">Select a channel to load its key.</div>
-            <div id="channel-key-status" class="channel-key-status muted" role="status"></div>
-          </div>
+          </section>
           <div id="settings"></div>
+        </div>
+
+        <div id="messages-view" style="display:none">
+          <div class="messages-header">
+            <div>
+              <h2>Bot Messages</h2>
+              <p class="muted">Edit per-channel reply templates grouped by behavior. Placeholders must match each message contract.</p>
+            </div>
+            <div class="messages-actions">
+              <button id="messages-reset-btn" type="button">Reset all to defaults</button>
+              <button id="messages-save-btn" type="button">Save changes</button>
+            </div>
+          </div>
+          <p id="messages-status" class="muted" role="status">Select a channel to load message templates.</p>
+          <div id="messages-catalog" class="messages-catalog"></div>
         </div>
 
         <div id="events-view" style="display:none">
@@ -193,9 +233,13 @@
           <div id="streamerbot-shortcuts" class="streamerbot-shortcuts">
             <div class="section-header">
               <h3 class="section-title">streamer.bot API shortcuts</h3>
-              <span id="streamerbot-shortcuts-status" class="muted">Select a channel to build API links.</span>
+              <div class="streamerbot-shortcuts-meta">
+                <button id="streamerbot-load-key" type="button">Load channel key</button>
+                <span id="streamerbot-shortcuts-status" class="muted">Select a channel to build API links. Auth-only endpoints will include a placeholder key until you load it.</span>
+              </div>
             </div>
             <div id="streamerbot-shortcut-list" class="streamerbot-shortcut-list"></div>
+            <p id="streamerbot-shortcuts-footer" class="muted streamerbot-shortcuts-footer"></p>
           </div>
         </div>
 

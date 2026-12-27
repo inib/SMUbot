@@ -21,6 +21,8 @@ class BotConfigApiTests(unittest.TestCase):
         self._settings_snapshot = backend_app.settings_store.snapshot()
         db = backend_app.SessionLocal()
         try:
+            db.query(backend_app.ChannelSettings).delete()
+            db.query(backend_app.ActiveChannel).delete()
             db.query(backend_app.BotConfig).delete()
             db.query(backend_app.TwitchUser).delete()
             db.query(backend_app.AppSetting).delete()
@@ -30,7 +32,7 @@ class BotConfigApiTests(unittest.TestCase):
                     "twitch_client_id": "client",
                     "twitch_client_secret": "secret",
                     "setup_complete": "1",
-                    "twitch_scopes": "channel:bot channel:read:subscriptions channel:read:vips",
+                    "twitch_scopes": "channel:bot channel:read:subscriptions channel:read:vips bits:read moderator:read:followers",
                     "bot_app_scopes": "user:read:chat user:write:chat user:bot",
                 },
             )
@@ -80,6 +82,282 @@ class BotConfigApiTests(unittest.TestCase):
         self.assertFalse(data["enabled"])
         self.assertEqual(data["scopes"], backend_app.get_bot_app_scopes())
         self.assertFalse(data["token_present"])
+
+    def test_add_channel_seeds_channel_bot_messages(self) -> None:
+        """Channel creation should seed per-message template rows for every catalog entry."""
+
+        response = self.client.post(
+            "/channels",
+            headers={"X-Admin-Token": backend_app.ADMIN_TOKEN},
+            json={"channel_name": "Seeded", "channel_id": "7001", "join_active": 1},
+        )
+        self.assertEqual(response.status_code, 200)
+
+        messages_response = self.client.get(
+            "/channels/Seeded/bot/messages",
+            headers={"X-Admin-Token": backend_app.ADMIN_TOKEN},
+        )
+        self.assertEqual(messages_response.status_code, 200)
+        payload = messages_response.json()
+        messages = payload["messages"]
+        self.assertEqual(len(messages), len(backend_app.BOT_MESSAGE_CATALOG))
+        by_id = {row["message_id"]: row for row in messages}
+        self.assertEqual(
+            by_id["request_added"]["template"],
+            backend_app.BOT_MESSAGE_DEFAULT_TEMPLATES["request_added"],
+        )
+        self.assertTrue(by_id["request_added"]["enabled"])
+
+    def test_channel_bot_message_update_and_bulk_reset(self) -> None:
+        """Single-item updates and bulk reset should mutate persisted templates."""
+
+        create_response = self.client.post(
+            "/channels",
+            headers={"X-Admin-Token": backend_app.ADMIN_TOKEN},
+            json={"channel_name": "TemplateChannel", "channel_id": "7002", "join_active": 1},
+        )
+        self.assertEqual(create_response.status_code, 200)
+
+        update_response = self.client.put(
+            "/channels/TemplateChannel/bot/messages/request_added",
+            headers={"X-Admin-Token": backend_app.ADMIN_TOKEN},
+            json={"template": "Custom added: {artist} - {title}", "enabled": False},
+        )
+        self.assertEqual(update_response.status_code, 200)
+        self.assertEqual(update_response.json()["template"], "Custom added: {artist} - {title}")
+        self.assertFalse(update_response.json()["enabled"])
+
+        channels_response = self.client.get("/channels")
+        self.assertEqual(channels_response.status_code, 200)
+        channel_payload = channels_response.json()[0]
+        self.assertEqual(
+            channel_payload["bot_message_templates"]["request_added"]["template"],
+            "Custom added: {artist} - {title}",
+        )
+        self.assertFalse(channel_payload["bot_message_templates"]["request_added"]["enabled"])
+
+        reset_response = self.client.post(
+            "/channels/TemplateChannel/bot/messages/bulk",
+            headers={"X-Admin-Token": backend_app.ADMIN_TOKEN},
+            json={"reset_to_defaults": True},
+        )
+        self.assertEqual(reset_response.status_code, 200)
+        by_id = {row["message_id"]: row for row in reset_response.json()["messages"]}
+        self.assertEqual(
+            by_id["request_added"]["template"],
+            backend_app.BOT_MESSAGE_DEFAULT_TEMPLATES["request_added"],
+        )
+        self.assertTrue(by_id["request_added"]["enabled"])
+
+    def test_channel_bot_message_update_accepts_settings_vars(self) -> None:
+        """Settings-derived placeholders should be accepted when saving templates."""
+
+        create_response = self.client.post(
+            "/channels",
+            headers={"X-Admin-Token": backend_app.ADMIN_TOKEN},
+            json={"channel_name": "SettingsVars", "channel_id": "7010", "join_active": 1},
+        )
+        self.assertEqual(create_response.status_code, 200)
+
+        update_response = self.client.put(
+            "/channels/SettingsVars/bot/messages/request_added",
+            headers={"X-Admin-Token": backend_app.ADMIN_TOKEN},
+            json={"template": "bits/point={settings_prio_bits_per_point} Added {artist}-{title}"},
+        )
+        self.assertEqual(update_response.status_code, 200)
+
+    def test_channel_bot_message_update_rejects_unknown_placeholder(self) -> None:
+        """Unknown placeholders should fail validation on save."""
+
+        create_response = self.client.post(
+            "/channels",
+            headers={"X-Admin-Token": backend_app.ADMIN_TOKEN},
+            json={"channel_name": "RejectUnknown", "channel_id": "7011", "join_active": 1},
+        )
+        self.assertEqual(create_response.status_code, 200)
+
+        update_response = self.client.put(
+            "/channels/RejectUnknown/bot/messages/request_added",
+            headers={"X-Admin-Token": backend_app.ADMIN_TOKEN},
+            json={"template": "bad {definitely_unknown_variable}"},
+        )
+        self.assertEqual(update_response.status_code, 400)
+        self.assertIn("unknown placeholders", update_response.json().get("detail", ""))
+
+    def test_channel_bot_message_update_rejects_cross_trigger_placeholder(self) -> None:
+        """Reward-only placeholders must be rejected for unrelated message IDs."""
+
+        create_response = self.client.post(
+            "/channels",
+            headers={"X-Admin-Token": backend_app.ADMIN_TOKEN},
+            json={"channel_name": "CrossTrigger", "channel_id": "7012", "join_active": 1},
+        )
+        self.assertEqual(create_response.status_code, 200)
+
+        update_response = self.client.put(
+            "/channels/CrossTrigger/bot/messages/award_follow",
+            headers={"X-Admin-Token": backend_app.ADMIN_TOKEN},
+            json={"template": "thanks {username} for {amount} bits"},
+        )
+        self.assertEqual(update_response.status_code, 400)
+        self.assertIn("unknown placeholders", update_response.json().get("detail", ""))
+
+    def test_runtime_announcement_uses_send_chat_pipeline(self) -> None:
+        """Runtime announcements should reuse the authoritative Send Chat path."""
+
+        db = backend_app.SessionLocal()
+        try:
+            channel = backend_app.ActiveChannel(channel_id="12345", channel_name="ChannelOne")
+            db.add(channel)
+            db.commit()
+        finally:
+            db.close()
+
+        with patch.object(backend_app, "_send_eventsub_chat_reply", return_value=(True, None)) as send_reply:
+            response = self.client.post(
+                "/bot/runtime/announcements",
+                headers={"X-Admin-Token": backend_app.ADMIN_TOKEN},
+                json={
+                    "channel": "ChannelOne",
+                    "message_id": "queue_position_changed",
+                    "template_vars": {
+                        "request_id": 55,
+                        "old_position": 8,
+                        "new_position": 3,
+                    },
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertTrue(payload["success"])
+        self.assertTrue(payload["sent"])
+        self.assertIsNone(payload.get("reason_code"))
+        self.assertEqual(payload["delivery_path"], "send_chat_pipeline")
+        self.assertEqual(payload["visibility"], "verbose")
+        send_reply.assert_called_once()
+        called_args, called_kwargs = send_reply.call_args
+        reply_payload = called_args[2] if len(called_args) > 2 else called_kwargs["reply"]
+        self.assertIsNone(called_kwargs["reply_parent_message_id"])
+        self.assertEqual(reply_payload["template_key"], "queue_position_changed")
+        self.assertEqual(reply_payload["visibility"], "verbose")
+
+    def test_runtime_announcement_rejects_unknown_message_id(self) -> None:
+        """Endpoint should fail fast for message IDs outside the shared catalog."""
+
+        db = backend_app.SessionLocal()
+        try:
+            channel = backend_app.ActiveChannel(channel_id="12346", channel_name="ChannelTwo")
+            db.add(channel)
+            db.commit()
+        finally:
+            db.close()
+
+        with patch.object(backend_app, "_send_eventsub_chat_reply", return_value=(True, None)) as send_reply:
+            response = self.client.post(
+                "/bot/runtime/announcements",
+                headers={"X-Admin-Token": backend_app.ADMIN_TOKEN},
+                json={"channel": "ChannelTwo", "message_id": "not_real", "template_vars": {}},
+            )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("unknown bot message_id", response.json().get("detail", ""))
+        send_reply.assert_not_called()
+
+    def test_runtime_announcement_returns_reason_code_when_unsent(self) -> None:
+        """Runtime announcement payload should include backend send reason metadata."""
+
+        db = backend_app.SessionLocal()
+        try:
+            channel = backend_app.ActiveChannel(channel_id="12347", channel_name="ChannelThree")
+            db.add(channel)
+            db.commit()
+        finally:
+            db.close()
+
+        with patch.object(backend_app, "_send_eventsub_chat_reply", return_value=(False, "suppressed_by_level")):
+            response = self.client.post(
+                "/bot/runtime/announcements",
+                headers={"X-Admin-Token": backend_app.ADMIN_TOKEN},
+                json={"channel": "ChannelThree", "message_id": "queue_position_changed", "template_vars": {}},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertFalse(payload["sent"])
+        self.assertEqual(payload["reason_code"], "suppressed_by_level")
+
+    def test_runtime_announcement_respects_mute_level_without_send_attempt(self) -> None:
+        """Muted channels should suppress runtime announcements before Send Chat API calls."""
+
+        db = backend_app.SessionLocal()
+        try:
+            channel = backend_app.ActiveChannel(channel_id="12348", channel_name="ChannelMute")
+            db.add(channel)
+            db.flush()
+            settings = backend_app.get_or_create_settings(db, channel.id)
+            settings.bot_message_level = "mute"
+            db.commit()
+        finally:
+            db.close()
+
+        with patch("backend_app.requests.post") as send_api_post:
+            response = self.client.post(
+                "/bot/runtime/announcements",
+                headers={"X-Admin-Token": backend_app.ADMIN_TOKEN},
+                json={"channel": "ChannelMute", "message_id": "queue_position_changed", "template_vars": {}},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertFalse(payload["sent"])
+        self.assertEqual(payload["reason_code"], "suppressed_by_level")
+        send_api_post.assert_not_called()
+
+    def test_runtime_announcement_suppresses_when_channel_disconnected(self) -> None:
+        """Disconnected channels should suppress runtime announcements before Send Chat API calls."""
+
+        db = backend_app.SessionLocal()
+        try:
+            channel = backend_app.ActiveChannel(channel_id="12349", channel_name="ChannelDisconnected", join_active=0)
+            db.add(channel)
+            db.commit()
+        finally:
+            db.close()
+
+        with patch("backend_app.requests.post") as send_api_post:
+            response = self.client.post(
+                "/bot/runtime/announcements",
+                headers={"X-Admin-Token": backend_app.ADMIN_TOKEN},
+                json={"channel": "ChannelDisconnected", "message_id": "queue_position_changed", "template_vars": {}},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertFalse(payload["sent"])
+        self.assertEqual(payload["reason_code"], "suppressed_disconnected")
+        send_api_post.assert_not_called()
+
+    def test_backfill_twitch_send_chat_auth_mode_setting_inserts_default_row(self) -> None:
+        """Backfill startup helper should insert missing auth-mode app setting."""
+
+        db = backend_app.SessionLocal()
+        try:
+            db.query(backend_app.AppSetting).filter(backend_app.AppSetting.key == "twitch_send_chat_auth_mode").delete()
+            db.commit()
+        finally:
+            db.close()
+        backend_app.settings_store.invalidate()
+
+        backend_app.backfill_twitch_send_chat_auth_mode_setting()
+
+        db = backend_app.SessionLocal()
+        try:
+            row = db.get(backend_app.AppSetting, "twitch_send_chat_auth_mode")
+            self.assertIsNotNone(row)
+            self.assertEqual(row.value, backend_app.TWITCH_SEND_CHAT_AUTH_MODE_DEFAULT)
+        finally:
+            db.close()
 
     def test_existing_config_missing_required_scopes_is_healed(self) -> None:
         db = backend_app.SessionLocal()
@@ -362,6 +640,24 @@ class BotConfigApiTests(unittest.TestCase):
             redirect_param,
             "https://secure.example.com/bot/config/oauth/callback",
         )
+
+    def test_bot_oauth_html_response_success_auto_closes_popup(self) -> None:
+        response = backend_app._bot_oauth_html_response(True, "Success message")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Success message", response.body.decode())
+        self.assertIn("setTimeout(function() {", response.body.decode())
+        self.assertIn("window.close()", response.body.decode())
+        self.assertIn("You can close this window.", response.body.decode())
+
+    def test_bot_oauth_html_response_failure_keeps_popup_open(self) -> None:
+        response = backend_app._bot_oauth_html_response(False, "OAuth denied by broadcaster")
+        self.assertEqual(response.status_code, 200)
+        html_body = response.body.decode()
+        self.assertIn("OAuth denied by broadcaster", html_body)
+        self.assertIn('"success": false', html_body)
+        self.assertIn('"error": "OAuth denied by broadcaster"', html_body)
+        self.assertIn("You may close this window.", html_body)
+        self.assertNotIn("window.close()", html_body)
 
 
 if __name__ == "__main__":

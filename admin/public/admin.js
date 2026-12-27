@@ -85,6 +85,7 @@ const credentialsSecretInput = document.getElementById('credentials-client-secre
 const credentialsSecretHint = document.getElementById('credentials-secret-hint');
 const credentialsRedirectInput = document.getElementById('credentials-redirect');
 const credentialsBotRedirectInput = document.getElementById('credentials-bot-redirect');
+const credentialsEventSubCallbackInput = document.getElementById('credentials-eventsub-callback');
 const scopesForm = document.getElementById('scopes-form');
 const twitchScopesInput = document.getElementById('twitch-scopes-input');
 const botScopesInput = document.getElementById('bot-scopes-input');
@@ -103,7 +104,26 @@ const state = {
       return '';
     }
   })(),
+  channelUiState: {},
 };
+const BOT_MESSAGE_LEVELS = ['mute', 'normal', 'verbose', 'debug'];
+const BOT_MESSAGE_FALLBACK_CATALOG = {
+  levels: [
+    { level: 'mute', description: 'No bot chat responses are sent.' },
+    { level: 'normal', description: 'Core user-visible command responses.' },
+    { level: 'verbose', description: 'Normal + informational lifecycle notices.' },
+    { level: 'debug', description: 'Verbose + diagnostic and troubleshooting output.' },
+  ],
+  messages: [
+    { id: 'queue.request.accepted', level: 'normal', description: 'Queue/request confirmation responses.', group: 'queue', customizable: true },
+    { id: 'commands.user.feedback', level: 'normal', description: 'Command feedback sent to users.', group: 'commands', customizable: true },
+    { id: 'lifecycle.join.leave', level: 'verbose', description: 'Join/leave/lifecycle activity notices.', group: 'lifecycle', customizable: false },
+    { id: 'rewards.pricing.events', level: 'verbose', description: 'Rewards and pricing event notifications.', group: 'rewards', customizable: false },
+    { id: 'errors.recoverable', level: 'debug', description: 'Debug/error diagnostics and recovery context.', group: 'errors', customizable: false },
+  ],
+};
+let botMessageLevelDescriptions = {};
+let botMessageCatalogCache = null;
 const channelListEl = document.getElementById('channel-list');
 const treeEl = document.getElementById('channel-tree');
 const botPanelEl = document.getElementById('bot-panel');
@@ -148,6 +168,34 @@ function parseScopesInput(value) {
     .split(/\s+/)
     .map(scope => scope.trim())
     .filter(Boolean);
+}
+
+function validateEventSubCallbackInput(value) {
+  const raw = (value || '').trim();
+  if (!raw) return { valid: true, normalized: '' };
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch (err) {
+    return { valid: false, message: 'EventSub Callback URI must be a valid absolute HTTPS URL.' };
+  }
+  const host = (parsed.hostname || '').toLowerCase().replace(/\.$/, '');
+  if (parsed.protocol !== 'https:') {
+    return { valid: false, message: 'EventSub Callback URI must start with https://.' };
+  }
+  if (parsed.pathname !== '/twitch/eventsub/callback') {
+    return { valid: false, message: 'EventSub Callback URI path must be exactly /twitch/eventsub/callback.' };
+  }
+  if (!host || host === 'localhost' || host === 'backend' || host === 'api'
+    || host.endsWith('.localhost')
+    || /\.(local|internal|lan|home|svc|cluster\.local)$/.test(host)) {
+    return { valid: false, message: 'EventSub Callback URI hostname must be public (no localhost/internal hosts).' };
+  }
+  if (!host.includes('.')) {
+    return { valid: false, message: 'EventSub Callback URI hostname must be a public DNS name.' };
+  }
+  const normalized = `${parsed.origin}/twitch/eventsub/callback`;
+  return { valid: true, normalized };
 }
 
 function setSetupStatus(text, variant) {
@@ -214,6 +262,10 @@ function applySystemConfig(config) {
   }
   if (credentialsBotRedirectInput) {
     credentialsBotRedirectInput.value = state.systemConfig?.bot_redirect_uri || '';
+  }
+  if (credentialsEventSubCallbackInput) {
+    credentialsEventSubCallbackInput.value = state.systemConfig?.eventsub_callback_override || '';
+    credentialsEventSubCallbackInput.setCustomValidity('');
   }
   if (credentialsSecretInput) {
     credentialsSecretInput.value = '';
@@ -323,6 +375,20 @@ async function handleCredentialsSubmit(event) {
       patch.bot_redirect_uri = botRedirect || null;
     }
   }
+  if (credentialsEventSubCallbackInput) {
+    const parsed = validateEventSubCallbackInput(credentialsEventSubCallbackInput.value);
+    if (!parsed.valid) {
+      credentialsEventSubCallbackInput.setCustomValidity(parsed.message || 'Invalid EventSub Callback URI.');
+      credentialsEventSubCallbackInput.reportValidity();
+      showSetupAlert(parsed.message || 'Invalid EventSub Callback URI.', 'error');
+      return;
+    }
+    credentialsEventSubCallbackInput.setCustomValidity('');
+    const eventSubCallback = parsed.normalized || '';
+    if ((state.systemConfig.eventsub_callback_override || '') !== eventSubCallback) {
+      patch.eventsub_callback_override = eventSubCallback || null;
+    }
+  }
   if (!Object.keys(patch).length) {
     showSetupAlert('No credential changes detected.', 'info');
     return;
@@ -419,6 +485,27 @@ async function fetchJson(path) {
     throw new Error(`request failed: ${res.status}`);
   }
   return res.json();
+}
+
+/**
+ * Fetch JSON from an admin-protected endpoint with both token and cookie auth.
+ * Dependencies: adminHeaders helper and browser Fetch API credentials support.
+ * Code customers: admin-only panel calls that should accept either explicit
+ * `X-Admin-Token` or existing admin session cookie fallback.
+ * Variables used/origin: `API` URL prefix and `state.adminToken` via
+ * `adminHeaders(...)`.
+ */
+async function fetchAdminJson(path) {
+  const response = await fetch(`${API}${path}`, {
+    headers: adminHeaders(),
+    credentials: 'include',
+  });
+  if (!response.ok) {
+    const error = new Error(`request failed: ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
+  return response.json();
 }
 
 async function fetchChannelOAuth(name) {
@@ -546,6 +633,233 @@ function renderSettings(container, settings) {
     container.appendChild(msg);
     return;
   }
+  container.appendChild(grid);
+}
+
+/**
+ * Retrieve bot message catalog metadata for the channel settings panel.
+ * Dependencies: backend endpoint `/bot/messages/catalog` and fetchAdminJson helper.
+ * Code customers: renderBotMessagesPanel matrix/list UI.
+ * Variables used/origin: `API` for endpoint base and module-level
+ * `botMessageCatalogCache` + `botMessageLevelDescriptions` memoization.
+ */
+async function loadBotMessageCatalog() {
+  if (botMessageCatalogCache && Array.isArray(botMessageCatalogCache.messages)) {
+    return botMessageCatalogCache;
+  }
+  const payload = await fetchAdminJson('/bot/messages/catalog');
+  const levels = Array.isArray(payload?.levels) ? payload.levels : [];
+  const messages = Array.isArray(payload?.messages) ? payload.messages : [];
+  botMessageLevelDescriptions = levels.reduce((acc, levelEntry) => {
+    const key = typeof levelEntry?.level === 'string' ? levelEntry.level : '';
+    if (key && typeof levelEntry?.description === 'string') {
+      acc[key] = levelEntry.description;
+    }
+    return acc;
+  }, {});
+  botMessageCatalogCache = { levels, messages };
+  return botMessageCatalogCache;
+}
+
+/**
+ * Persist the selected bot message level for a channel.
+ * Dependencies: adminHeaders token helper and channel settings PUT endpoint.
+ * Code customers: level selector in renderBotMessagesPanel.
+ * Variables used/origin: `state.adminToken` from local storage-backed state
+ * and caller-supplied `channelName`/`level`.
+ */
+async function saveChannelBotMessageLevel(channelName, level) {
+  if (!state.adminToken) {
+    throw new Error('Admin token required to update channel settings.');
+  }
+  const response = await fetch(`${API}/channels/${encodeURIComponent(channelName)}/settings`, {
+    method: 'PUT',
+    headers: adminHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ bot_message_level: level }),
+  });
+  if (!response.ok) {
+    throw new Error(`request failed: ${response.status}`);
+  }
+  return response.json();
+}
+
+function messageIncludedInLevel(messageLevel, selectedLevel) {
+  if (selectedLevel === 'mute') return false;
+  return BOT_MESSAGE_LEVELS.indexOf(messageLevel) <= BOT_MESSAGE_LEVELS.indexOf(selectedLevel);
+}
+
+function buildBotLevelBadge(level) {
+  const badge = document.createElement('span');
+  badge.className = `badge bot-level-badge level-${level}`;
+  badge.textContent = level;
+  return badge;
+}
+
+/**
+ * Build a prominent warning card when live bot-message catalog loading fails.
+ * Dependencies: DOM APIs and admin auth state from `state.adminToken`.
+ * Code customers: renderBotMessagesPanel fallback/error path.
+ * Variables used/origin: fetch error `err.status` from fetchAdminJson helpers.
+ */
+function renderBotCatalogWarningCard(err) {
+  const warning = document.createElement('div');
+  warning.className = 'bot-message-warning-card';
+  const heading = document.createElement('strong');
+  heading.textContent = 'Live bot-message catalog unavailable';
+  warning.appendChild(heading);
+
+  const reason = document.createElement('div');
+  if (err && typeof err.status === 'number' && err.status === 401) {
+    reason.textContent = 'Reason: 401 unauthorized.';
+  } else {
+    reason.textContent = `Reason: ${err instanceof Error ? err.message : 'request failed while loading /bot/messages/catalog.'}`;
+  }
+  warning.appendChild(reason);
+
+  const remediation = document.createElement('div');
+  remediation.textContent = 'Remediation: set admin token or sign in, then refresh to load the live matrix.';
+  warning.appendChild(remediation);
+  return warning;
+}
+
+/**
+ * Return a lightweight local fallback matrix when the catalog endpoint fails.
+ * Dependencies: local constant BOT_MESSAGE_FALLBACK_CATALOG.
+ * Code customers: renderBotMessagesPanel degraded catalog mode.
+ * Variables used/origin: module-level fallback definitions and level descriptions.
+ */
+function getFallbackBotMessageCatalog() {
+  const levels = BOT_MESSAGE_FALLBACK_CATALOG.levels.slice();
+  const messages = BOT_MESSAGE_FALLBACK_CATALOG.messages.slice();
+  botMessageLevelDescriptions = levels.reduce((acc, levelEntry) => {
+    const key = typeof levelEntry?.level === 'string' ? levelEntry.level : '';
+    if (key && typeof levelEntry?.description === 'string') {
+      acc[key] = levelEntry.description;
+    }
+    return acc;
+  }, {});
+  return { levels, messages };
+}
+
+/**
+ * Render the per-channel Bot Messages tab controls and inclusion matrix.
+ * Dependencies: channel settings endpoints and loadBotMessageCatalog metadata.
+ * Code customers: renderChannelTree channel detail tabs.
+ * Variables used/origin: channel login from active channel records and
+ * `state.channelUiState` extension map for future per-message overrides.
+ */
+async function renderBotMessagesPanel(container, channelName, settings) {
+  container.innerHTML = '';
+  const channelKey = (channelName || '').toLowerCase();
+  if (!state.channelUiState[channelKey]) {
+    state.channelUiState[channelKey] = {
+      botMessages: {
+        selectedLevel: 'normal',
+        // TODO(future-cleanup): currently unused until per-message editing UI lands.
+        perMessageOverrides: {},
+      },
+    };
+  }
+  const panelState = state.channelUiState[channelKey].botMessages;
+  panelState.selectedLevel = settings?.bot_message_level || panelState.selectedLevel || 'normal';
+
+  const helper = document.createElement('p');
+  helper.className = 'bot-message-helper';
+  helper.textContent = 'Inheritance: Normal ⊂ Verbose ⊂ Debug. Mute overrides all levels and sends nothing.';
+  container.appendChild(helper);
+
+  const controlWrap = document.createElement('div');
+  controlWrap.className = 'bot-message-controls';
+  const selectorLabel = document.createElement('label');
+  selectorLabel.textContent = 'Bot message level';
+  selectorLabel.setAttribute('for', `bot-message-level-${channelKey}`);
+  const selector = document.createElement('select');
+  selector.id = `bot-message-level-${channelKey}`;
+  selector.className = 'bot-message-select';
+  BOT_MESSAGE_LEVELS.forEach(level => {
+    const option = document.createElement('option');
+    option.value = level;
+    option.textContent = level[0].toUpperCase() + level.slice(1);
+    option.selected = panelState.selectedLevel === level;
+    selector.appendChild(option);
+  });
+  const selectorHelp = document.createElement('div');
+  selectorHelp.className = 'form-hint';
+  selectorHelp.textContent = botMessageLevelDescriptions[panelState.selectedLevel] || '';
+  selector.addEventListener('change', async () => {
+    const nextLevel = selector.value;
+    selector.disabled = true;
+    try {
+      const updated = await saveChannelBotMessageLevel(channelName, nextLevel);
+      panelState.selectedLevel = updated?.bot_message_level || nextLevel;
+      selectorHelp.textContent = botMessageLevelDescriptions[panelState.selectedLevel] || '';
+      await renderBotMessagesPanel(container, channelName, updated);
+    } catch (err) {
+      console.error('failed to update bot message level', channelName, err);
+      selector.value = panelState.selectedLevel;
+      selectorHelp.textContent = err instanceof Error ? err.message : 'Failed to update bot message level.';
+    } finally {
+      selector.disabled = false;
+    }
+  });
+  controlWrap.appendChild(selectorLabel);
+  controlWrap.appendChild(selector);
+  controlWrap.appendChild(selectorHelp);
+  container.appendChild(controlWrap);
+
+  let catalog = null;
+  try {
+    catalog = await loadBotMessageCatalog();
+  } catch (err) {
+    container.appendChild(renderBotCatalogWarningCard(err));
+    catalog = getFallbackBotMessageCatalog();
+  }
+  const rows = Array.isArray(catalog?.messages) ? catalog.messages.slice() : [];
+  rows.sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+  if (!rows.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = 'Bot message catalog metadata unavailable.';
+    container.appendChild(empty);
+    return;
+  }
+
+  const grid = document.createElement('div');
+  grid.className = 'bot-message-grid';
+  rows.forEach(entry => {
+    const level = BOT_MESSAGE_LEVELS.includes(entry.level) ? entry.level : 'normal';
+    const card = document.createElement('div');
+    card.className = 'bot-message-card';
+    const title = document.createElement('div');
+    title.className = 'bot-message-card-head';
+    const idEl = document.createElement('code');
+    idEl.textContent = entry.id || 'unknown_message';
+    title.appendChild(idEl);
+    title.appendChild(buildBotLevelBadge(level));
+    card.appendChild(title);
+
+    const meta = document.createElement('div');
+    meta.className = 'bot-message-meta';
+    const category = entry.group ? `Category: ${entry.group}` : 'Category: uncategorized';
+    const included = messageIncludedInLevel(level, panelState.selectedLevel);
+    const customizableText = entry.customizable === false ? 'Fixed template' : 'Customizable template';
+    meta.textContent = `${category} • ${included ? 'Included' : 'Excluded'} at current level • ${customizableText}`;
+    card.appendChild(meta);
+
+    if (entry.description) {
+      const desc = document.createElement('div');
+      desc.className = 'bot-message-desc';
+      desc.textContent = entry.description;
+      card.appendChild(desc);
+    }
+    if (entry.template_key && entry.template_key !== entry.id) {
+      const template = document.createElement('div');
+      template.className = 'bot-message-desc';
+      template.textContent = `Template key: ${entry.template_key}`;
+      card.appendChild(template);
+    }
+    grid.appendChild(card);
+  });
   container.appendChild(grid);
 }
 
@@ -702,11 +1016,58 @@ async function renderChannelTree(channels, oauthMap) {
     summary.appendChild(meta);
     details.appendChild(summary);
 
+    const channelTabs = document.createElement('div');
+    const channelDetailSummary = document.createElement('div');
+    channelDetailSummary.className = 'channel-detail-summary';
+    channelDetailSummary.textContent = 'Bot Messages tab shows included responses by level and contains the message matrix.';
+    details.appendChild(channelDetailSummary);
+
+    channelTabs.className = 'channel-detail-tabs';
+    const tabButtons = [
+      { id: 'custom-settings', label: 'Custom Settings' },
+      { id: 'bot-messages', label: 'Bot Messages (Matrix)' },
+      { id: 'active-streams', label: 'Active Streams' },
+    ];
+    const panelMap = new Map();
+    tabButtons.forEach((tab, index) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = `channel-detail-tab${index === 0 ? ' active' : ''}`;
+      button.dataset.channelTab = tab.id;
+      button.textContent = tab.label;
+      channelTabs.appendChild(button);
+    });
+    details.appendChild(channelTabs);
+
     const settingsWrapper = document.createElement('div');
-    const settingsTitle = document.createElement('h3');
-    settingsTitle.textContent = 'Custom Settings';
-    details.appendChild(settingsTitle);
+    settingsWrapper.className = 'channel-detail-panel active';
+    settingsWrapper.dataset.channelPanel = 'custom-settings';
+    panelMap.set('custom-settings', settingsWrapper);
     details.appendChild(settingsWrapper);
+
+    const botMessagesWrapper = document.createElement('div');
+    botMessagesWrapper.className = 'channel-detail-panel';
+    botMessagesWrapper.dataset.channelPanel = 'bot-messages';
+    panelMap.set('bot-messages', botMessagesWrapper);
+    details.appendChild(botMessagesWrapper);
+
+    const streamContainer = document.createElement('div');
+    streamContainer.className = 'channel-detail-panel';
+    streamContainer.dataset.channelPanel = 'active-streams';
+    panelMap.set('active-streams', streamContainer);
+    details.appendChild(streamContainer);
+
+    channelTabs.querySelectorAll('.channel-detail-tab').forEach(button => {
+      button.addEventListener('click', () => {
+        const selected = button.dataset.channelTab;
+        channelTabs.querySelectorAll('.channel-detail-tab').forEach(node => {
+          node.classList.toggle('active', node === button);
+        });
+        panelMap.forEach((panel, panelId) => {
+          panel.classList.toggle('active', panelId === selected);
+        });
+      });
+    });
 
     let settings = null;
     try {
@@ -715,12 +1076,7 @@ async function renderChannelTree(channels, oauthMap) {
       console.error('failed to load settings for', ch.channel_name, err);
     }
     renderSettings(settingsWrapper, settings);
-
-    const streamTitle = document.createElement('h3');
-    streamTitle.textContent = 'Active Streams';
-    details.appendChild(streamTitle);
-    const streamContainer = document.createElement('div');
-    details.appendChild(streamContainer);
+    await renderBotMessagesPanel(botMessagesWrapper, ch.channel_name, settings);
 
     let streams = [];
     try {
@@ -1205,6 +1561,11 @@ async function startBotOAuthFlow() {
   }
 }
 
+/**
+ * Process OAuth completion messages from the bot authorization popup.
+ * Dependencies: window.postMessage payload from backend callback HTML and showBotAlert/loadBotConfig UI helpers.
+ * Variables used: API_ORIGIN (trusted origin), botOAuthWindow + botOAuthPending (popup lifecycle), botAuthorizeBtn/currentUser (button state).
+ */
 function handleBotOAuthMessage(event) {
   if (!event || !event.data || event.data.type !== 'bot-oauth-complete') {
     return;
@@ -1212,20 +1573,23 @@ function handleBotOAuthMessage(event) {
   if (API_ORIGIN && event.origin !== API_ORIGIN) {
     return;
   }
+  const payload = event.data || {};
+  const successful = payload.success === true;
   botOAuthPending = false;
-  if (botOAuthWindow && !botOAuthWindow.closed) {
+  if (successful && botOAuthWindow && !botOAuthWindow.closed) {
     try {
       botOAuthWindow.close();
     } catch (_) {
       // ignore errors closing popup
     }
   }
-  botOAuthWindow = null;
+  if (successful) {
+    botOAuthWindow = null;
+  }
   if (botAuthorizeBtn) {
     botAuthorizeBtn.disabled = !currentUser;
   }
-  const payload = event.data || {};
-  if (payload.success) {
+  if (successful) {
     showBotAlert('Bot authorization completed successfully.', 'info');
     loadBotConfig();
   } else {
@@ -1357,6 +1721,12 @@ window.addEventListener('DOMContentLoaded', () => {
   });
   if (credentialsForm) {
     credentialsForm.addEventListener('submit', handleCredentialsSubmit);
+  }
+  if (credentialsEventSubCallbackInput) {
+    credentialsEventSubCallbackInput.addEventListener('input', () => {
+      const parsed = validateEventSubCallbackInput(credentialsEventSubCallbackInput.value);
+      credentialsEventSubCallbackInput.setCustomValidity(parsed.valid ? '' : (parsed.message || 'Invalid EventSub Callback URI.'));
+    });
   }
   if (scopesForm) {
     scopesForm.addEventListener('submit', handleScopesSubmit);
