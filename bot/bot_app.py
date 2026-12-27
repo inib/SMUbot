@@ -5,6 +5,7 @@ from enum import IntEnum
 from dataclasses import dataclass
 from pathlib import Path
 from datetime import datetime, timedelta
+from urllib.parse import quote_plus
 from command_resolution import default_commands_map, load_commands_map
 from template_vars import (
     build_allowed_template_vars,
@@ -195,18 +196,17 @@ class Backend:
         no matches exist.
         """
 
-        users_response = await self._req('GET', f"/channels/{channel}/users?search={username}")
-        items = []
-        if isinstance(users_response, dict):
-            raw_items = users_response.get('items') or []
-            if isinstance(raw_items, list):
-                items = raw_items
-        elif isinstance(users_response, list):  # backward compatibility if pagination is bypassed
-            items = users_response
-
-        for user in items:
-            if user.get('twitch_id') == twitch_id and user.get('id') is not None:
-                return user['id']
+        response = await self._req('GET', f"/channels/{channel}/users?search={quote_plus(username)}")
+        items = response.get('items') if isinstance(response, dict) else response
+        if not isinstance(items, list):
+            logger.warning("Unexpected user search response for channel %s", channel)
+        else:
+            for user in items:
+                if not isinstance(user, dict):
+                    logger.warning("Invalid user search entry for channel %s", channel)
+                    break
+                if user.get('twitch_id') == twitch_id and user.get('id') is not None:
+                    return user['id']
 
         resp = await self._req('POST', f"/channels/{channel}/users", { 'twitch_id': twitch_id, 'username': username })
         return resp['id']
